@@ -187,6 +187,7 @@ type Agent struct {
 	fetchedOK  bool // the config was fetched from the server in this run
 	fetchBad   bool // the last config fetch failed for a reason other than the network
 	confirmed  bool
+	everAlive  bool // the kiosk was alive at some check in this run (see confirmNew)
 
 	// Shared with other goroutines (status readers, the watchdog).
 	mu       sync.Mutex

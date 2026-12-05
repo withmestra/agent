@@ -96,7 +96,8 @@ Two kinds of key keep a screen under its operator's control, and both are checke
 A new version is installed next to the running one and the launcher (`mestra-agent-launch`, which is never
 updated) starts it. If the new version does not report itself healthy, or keeps crashing, the launcher goes
 back to the previous version after three starts. A new version that is only offline is not rolled back for it:
-it waits for the network. The wire formats are in [PROTOCOL.md](PROTOCOL.md).
+it waits for the network. A config the server sends that the new version refuses during its first two minutes
+rolls the update back. The wire formats are in [PROTOCOL.md](PROTOCOL.md).
 
 ## Platforms
 

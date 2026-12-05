@@ -4,10 +4,12 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
-	"net/http"
+	"strings"
 	"time"
 
 	"withmestra.com/agent/client"
@@ -64,11 +66,15 @@ func (a *Agent) selfUpdate(ctx context.Context) {
 
 // confirmNew confirms the running build once a config fetch has worked in this run (a 304 counts) and the app
 // is on screen. A build that is only offline is not failing: it stays pending and keeps running until the
-// network returns. Past healthWindow it has failed when the browser is not up, or when the config fetch fails
-// for a reason other than the network (a refused config, an error status); the launcher then counts the start.
+// network returns. The browser only has to have been up once in this run: a slow cold start is not a failure,
+// and a later death is the watchdog's business. Past healthWindow the build has failed when the browser never
+// came up, or when the config fetch fails for a reason other than the network or the server's health (a
+// refused config, a 4xx); the launcher then counts the start.
 func (a *Agent) confirmNew(ctx context.Context, now time.Time) {
-	alive := a.alive(ctx)
-	if a.fetchedOK && alive {
+	if a.alive(ctx) { // an error from the check counts as not alive for this sample only
+		a.everAlive = true
+	}
+	if a.fetchedOK && a.everAlive {
 		if err := a.o.Updater.ConfirmHealthy(); err != nil {
 			a.log.Warn("could not record that the new version works", "error", err)
 			return // tried again next time round; the launcher counts starts meanwhile
@@ -77,8 +83,8 @@ func (a *Agent) confirmNew(ctx context.Context, now time.Time) {
 		a.log.Info("the new version works", "version", Version)
 		return
 	}
-	if (!alive || a.fetchBad) && !now.Before(a.started.Add(healthWindow)) {
-		a.log.Error("the new version did not come up", "version", Version, "kiosk_alive", alive, "config_fetch_failing", a.fetchBad)
+	if (!a.everAlive || a.fetchBad) && !now.Before(a.started.Add(healthWindow)) {
+		a.log.Error("the new version did not come up", "version", Version, "kiosk_ever_alive", a.everAlive, "config_fetch_failing", a.fetchBad)
 		a.fatal = ErrUnhealthy
 	}
 }
@@ -125,13 +131,26 @@ func (a *Agent) nextUpdateWake(now time.Time) time.Time {
 	return a.nextUpdate
 }
 
-// networkError reports whether err is the network failing (no route, refused, timed out, cut off) or the
-// server being unwell (5xx, 429), rather than the server or the device refusing something. Neither says
-// anything against a new build.
+// networkError reports whether err is the network failing (no route, refused, timed out, cut off), a TLS
+// failure (a device with no battery clock sees "certificate not yet valid" until it has the time), or the
+// server being unwell (5xx, 429, 408), rather than the server or the device refusing something. None of
+// them says anything against a new build.
 func networkError(err error) bool {
 	var se *client.StatusError
 	if errors.As(err, &se) {
-		return se.Status >= 500 || se.Status == http.StatusTooManyRequests
+		return se.Temporary()
+	}
+	var (
+		inv  x509.CertificateInvalidError
+		auth x509.UnknownAuthorityError
+		host x509.HostnameError
+		ver  *tls.CertificateVerificationError
+		rec  tls.RecordHeaderError
+		alrt tls.AlertError
+	)
+	if errors.As(err, &inv) || errors.As(err, &auth) || errors.As(err, &host) || errors.As(err, &ver) ||
+		errors.As(err, &rec) || errors.As(err, &alrt) || strings.Contains(err.Error(), "tls: ") {
+		return true
 	}
 	var ne net.Error
 	return errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)

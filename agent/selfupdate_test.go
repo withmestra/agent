@@ -4,6 +4,8 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -318,6 +320,75 @@ func TestNetworkError(t *testing.T) {
 	} {
 		if got := networkError(err); got != want {
 			t.Errorf("networkError(%v) = %v, want %v", err, got, want)
+		}
+	}
+}
+
+// elapsedHook calls f with the time since start on each round.
+func elapsedHook(r *loopRig, start time.Time, f func(el time.Duration)) func(int) {
+	return func(int) { f(r.clock.Now().Sub(start)) }
+}
+
+func TestSlowKioskStartWithinTheWindowIsFine(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	f.pending.Store(true)
+	r, a := updaterRig(t, f)
+	r.kiosk.dead = true
+	start := r.clock.Now()
+	err := r.run(a, 200, elapsedHook(r, start, func(el time.Duration) {
+		if el >= 115*time.Second {
+			r.kiosk.dead = false
+		}
+	}))
+	expectCanceled(t, err)
+	if f.confirms.Load() != 1 {
+		t.Errorf("%d confirmations, want 1", f.confirms.Load())
+	}
+}
+
+// The browser was up, then died, and the config only arrives after the window: the build is not failed for a
+// death the watchdog deals with.
+func TestKioskThatWasAliveAndLaterDiedIsNotAFailure(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	f.pending.Store(true)
+	r, a := updaterRig(t, f)
+	expectCanceled(t, r.run(a, 2, nil)) // an earlier run stored the config
+	r.configStatus.Store(503)           // the server is unwell: no fetch works yet
+	r.kiosk.dead = true
+	b := r.newAgent(func(o *Options) { o.Updater = f })
+	start := r.clock.Now()
+	err := r.run(b, 200, elapsedHook(r, start, func(el time.Duration) {
+		switch {
+		case el >= 125*time.Second:
+			r.configStatus.Store(0)
+		case el >= 100*time.Second:
+			r.kiosk.dead = true
+		case el >= 30*time.Second:
+			r.kiosk.dead = false
+		}
+	}))
+	expectCanceled(t, err)
+	if f.confirms.Load() != 1 {
+		t.Errorf("%d confirmations, want 1", f.confirms.Load())
+	}
+}
+
+func TestTLSTroubleIsNotTheBuildsFault(t *testing.T) {
+	t.Parallel()
+	notYet := x509.CertificateInvalidError{Reason: x509.Expired}
+	for name, err := range map[string]error{
+		"certificate not yet valid (no clock)": &url.Error{Op: "Get", URL: "https://x", Err: &tls.CertificateVerificationError{Err: notYet}},
+		"bare invalid certificate":             notYet,
+		"unknown authority":                    x509.UnknownAuthorityError{},
+		"hostname":                             x509.HostnameError{Host: "x"},
+		"not TLS at all":                       tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"},
+		"alert":                                fmt.Errorf("get: %w", tls.AlertError(40)),
+		"handshake text":                       errors.New("remote error: tls: handshake failure"),
+	} {
+		if !networkError(err) {
+			t.Errorf("%s: counted against the build", name)
 		}
 	}
 }
