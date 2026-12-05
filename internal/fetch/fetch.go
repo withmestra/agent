@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,59 @@ import (
 
 // PartSuffix is appended to the destination name while a download is unfinished.
 const PartSuffix = ".part"
+
+// MetaSuffix names the file beside the partial file that records the server's
+// validator (ETag or Last-Modified) for the bytes already received.
+const MetaSuffix = ".part.meta"
+
+// validator identifies the version of the content a partial file came from.
+type validator struct {
+	ETag         string `json:"etag,omitempty"`
+	LastModified string `json:"last_modified,omitempty"`
+}
+
+func (v validator) ifRange() string {
+	if v.ETag != "" {
+		return v.ETag
+	}
+	return v.LastModified
+}
+
+// validatorOf takes the validator from response headers. A weak ETag cannot
+// be used in If-Range, so it is ignored in favour of Last-Modified.
+func validatorOf(h http.Header) validator {
+	var v validator
+	if e := h.Get("ETag"); e != "" && !strings.HasPrefix(e, "W/") {
+		v.ETag = e
+	}
+	if v.ETag == "" {
+		v.LastModified = h.Get("Last-Modified")
+	}
+	return v
+}
+
+func readValidator(dst string) validator {
+	var v validator
+	if b, err := os.ReadFile(dst + MetaSuffix); err == nil {
+		json.Unmarshal(b, &v)
+	}
+	return v
+}
+
+func writeValidator(dst string, v validator) error {
+	if v == (validator{}) {
+		os.Remove(dst + MetaSuffix)
+		return nil
+	}
+	b, _ := json.Marshal(v)
+	return os.WriteFile(dst+MetaSuffix, b, 0o600)
+}
+
+// discard removes a partial file and its validator.
+func discard(part string) {
+	os.Remove(part)
+	os.Remove(strings.TrimSuffix(part, PartSuffix) + MetaSuffix)
+}
 
 // ToFile downloads url to dst. See Download for the details.
 func ToFile(ctx context.Context, client *http.Client, url, dst, wantSHA256 string, maxSize int64) error {
@@ -48,7 +102,7 @@ func Download(ctx context.Context, client *http.Client, url, dst, wantSHA256 str
 	}
 	// A second attempt without Range covers a stale or mismatched partial file.
 	for attempt := 0; attempt < 2; attempt++ {
-		retry, err := fetchOnce(ctx, client, url, part, maxSize)
+		retry, err := fetchOnce(ctx, client, url, dst, wantSHA256 != "", maxSize)
 		if retry {
 			continue
 		}
@@ -62,32 +116,43 @@ func Download(ctx context.Context, client *http.Client, url, dst, wantSHA256 str
 		return "", 0, fmt.Errorf("fetch: %w", err)
 	}
 	if maxSize > 0 && size > maxSize {
-		os.Remove(part)
+		discard(part)
 		return "", 0, fmt.Errorf("fetch: %s is larger than the %d byte limit", url, maxSize)
 	}
 	if wantSHA256 != "" && sum != strings.ToLower(wantSHA256) {
-		os.Remove(part)
+		discard(part)
 		return "", 0, fmt.Errorf("fetch: %s has sha256 %s, want %s", url, sum, wantSHA256)
 	}
 	if err := os.Rename(part, dst); err != nil {
 		return "", 0, fmt.Errorf("fetch: %w", err)
 	}
+	os.Remove(dst + MetaSuffix)
 	if err := syncDir(filepath.Dir(dst)); err != nil {
 		return "", 0, fmt.Errorf("fetch: %w", err)
 	}
 	return sum, size, nil
 }
 
-// fetchOnce makes one request and appends the body to part. retry is true when
-// the partial file was thrown away and a fresh request should be made.
-func fetchOnce(ctx context.Context, client *http.Client, url, part string, maxSize int64) (retry bool, err error) {
+// fetchOnce makes one request and appends the body to the partial file of
+// dst. retry is true when the partial file was thrown away and a fresh
+// request should be made. A partial file is only continued when the server
+// can confirm it is still the same content: with If-Range and the validator
+// saved from the first response, or, with no validator, when the caller will
+// check the whole file against a known hash.
+func fetchOnce(ctx context.Context, client *http.Client, url, dst string, hashKnown bool, maxSize int64) (retry bool, err error) {
+	part := dst + PartSuffix
 	var have int64
 	if st, err := os.Stat(part); err == nil {
 		have = st.Size()
-		if maxSize > 0 && have > maxSize {
-			os.Remove(part)
-			have = 0
-		}
+	}
+	v := readValidator(dst)
+	if have > 0 && ((maxSize > 0 && have > maxSize) || (v == (validator{}) && !hashKnown)) {
+		discard(part)
+		have = 0
+		v = validator{}
+	}
+	if have == 0 {
+		discard(part)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -95,6 +160,9 @@ func fetchOnce(ctx context.Context, client *http.Client, url, part string, maxSi
 	}
 	if have > 0 {
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(have, 10)+"-")
+		if ir := v.ifRange(); ir != "" {
+			req.Header.Set("If-Range", ir)
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -105,11 +173,15 @@ func fetchOnce(ctx context.Context, client *http.Client, url, part string, maxSi
 	flags := os.O_WRONLY | os.O_CREATE | os.O_APPEND
 	switch resp.StatusCode {
 	case http.StatusOK:
+		// A whole new body: the partial file, if any, is not part of it.
 		have = 0
 		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+		if err := writeValidator(dst, validatorOf(resp.Header)); err != nil {
+			return false, fmt.Errorf("fetch: %w", err)
+		}
 	case http.StatusPartialContent:
 		if start, ok := rangeStart(resp.Header.Get("Content-Range")); !ok || start != have {
-			os.Remove(part)
+			discard(part)
 			return true, nil
 		}
 	case http.StatusRequestedRangeNotSatisfiable:
@@ -118,13 +190,13 @@ func fetchOnce(ctx context.Context, client *http.Client, url, part string, maxSi
 		}
 		// The partial file may already be the whole file, or be stale;
 		// start over rather than guess.
-		os.Remove(part)
+		discard(part)
 		return true, nil
 	default:
 		return false, fmt.Errorf("fetch: %s: %s", url, resp.Status)
 	}
 	if maxSize > 0 && resp.ContentLength >= 0 && have+resp.ContentLength > maxSize {
-		os.Remove(part)
+		discard(part)
 		return false, fmt.Errorf("fetch: %s is larger than the %d byte limit", url, maxSize)
 	}
 	f, err := os.OpenFile(part, flags, 0o600)
@@ -139,7 +211,7 @@ func fetchOnce(ctx context.Context, client *http.Client, url, part string, maxSi
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if maxSize > 0 && have+n > maxSize {
-		os.Remove(part)
+		discard(part)
 		return false, fmt.Errorf("fetch: %s is larger than the %d byte limit", url, maxSize)
 	}
 	// Bytes received before an error stay in the partial file for the next try.

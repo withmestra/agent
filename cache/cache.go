@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 
+	"withmestra.com/agent/internal/diskfree"
 	"withmestra.com/agent/internal/fetch"
 	"withmestra.com/agent/state"
 )
@@ -68,22 +69,15 @@ func ID(url string) string {
 }
 
 // New opens the cache with a total size cap of maxBytes. A zero or negative
-// maxBytes means half the free disk space at this moment (see DefaultMax).
-// Files that are not in the index (a download cut short by a crash after the
-// file was complete) are deleted; partial downloads are kept for resuming.
+// maxBytes means half of what the cache could use now: the free disk space
+// plus the files it already holds. Files that are not in the index and
+// abandoned partial downloads are deleted.
 func New(d *state.Dir, client *http.Client, maxBytes int64) (*Cache, error) {
 	dir := d.Path("cache")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("cache: %w", err)
 	}
-	if maxBytes <= 0 {
-		m, err := DefaultMax(dir)
-		if err != nil {
-			return nil, fmt.Errorf("cache: %w", err)
-		}
-		maxBytes = m
-	}
-	c := &Cache{state: d, client: client, dir: dir, max: maxBytes, entries: map[string]*stored{}, inflight: map[string]*call{}}
+	c := &Cache{state: d, client: client, dir: dir, entries: map[string]*stored{}, inflight: map[string]*call{}}
 	var idx index
 	if _, err := d.ReadJSON(indexFile, &idx); err != nil {
 		// A damaged index is the same as an empty cache; the files are re-downloaded on demand.
@@ -100,12 +94,20 @@ func New(d *state.Dir, client *http.Client, maxBytes int64) (*Cache, error) {
 	}
 	if des, err := os.ReadDir(dir); err == nil {
 		for _, de := range des {
-			id, ok := strings.CutSuffix(de.Name(), ".bin")
-			if ok && c.entries[id] == nil {
+			id, isBin := strings.CutSuffix(de.Name(), ".bin")
+			if (isBin && c.entries[id] == nil) || strings.Contains(de.Name(), ".bin.part") {
 				os.Remove(filepath.Join(dir, de.Name()))
 			}
 		}
 	}
+	if maxBytes <= 0 {
+		free, err := diskfree.Avail(dir)
+		if err != nil {
+			return nil, fmt.Errorf("cache: %w (set the cache size explicitly)", err)
+		}
+		maxBytes = (free + c.total()) / 2
+	}
+	c.max = maxBytes
 	return c, nil
 }
 

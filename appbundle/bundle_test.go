@@ -426,3 +426,86 @@ func TestInstallRefusesNonBundleApp(t *testing.T) {
 		t.Fatal("url app accepted")
 	}
 }
+
+func TestCurrentAndMarkGoodDoNotWaitForADownload(t *testing.T) {
+	t.Parallel()
+	oldZ := goodZip(t, "old")
+	newZ := makeZip(t, entry{name: "index.html", body: strings.Repeat("n", 20000)})
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/old" {
+			http.ServeContent(w, r, "b.zip", time.Time{}, bytes.NewReader(oldZ))
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(newZ)))
+		w.WriteHeader(200)
+		w.Write(newZ[:len(newZ)/2])
+		w.(http.Flusher).Flush()
+		close(started)
+		<-release // the body stays open until the test lets it finish
+		w.Write(newZ[len(newZ)/2:])
+	}))
+	defer srv.Close()
+	s, _ := newStore(t, srv)
+	oldApp := appFor(srv.URL+"/old", oldZ, "1")
+	oldDir, err := s.Install(t.Context(), oldApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newApp := appFor(srv.URL+"/new", newZ, "2")
+	done := make(chan error, 1)
+	go func() { _, err := s.Install(t.Context(), newApp); done <- err }()
+	<-started
+
+	// Everything the local server and the agent call must answer while the download is stuck.
+	if dir, v := s.Current(); dir != oldDir || v != "1" {
+		t.Fatalf("Current during install = %q %q", dir, v)
+	}
+	if err := s.MarkGood(oldApp.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	// The unfinished download must survive that MarkGood's pruning.
+	if _, err := os.Stat(filepath.Join(s.root, newApp.SHA256+".zip.part")); err != nil {
+		t.Fatalf("in-flight download pruned: %v", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if dir, v := s.Current(); dir != filepath.Join(s.root, newApp.SHA256) || v != "2" {
+		t.Fatalf("after install: %q %q", dir, v)
+	}
+	es, _ := os.ReadDir(s.root)
+	for _, e := range es {
+		if strings.HasPrefix(e.Name(), trashStem) {
+			t.Fatalf("trash %s left behind", e.Name())
+		}
+	}
+}
+
+func TestOversizeBundleRefusedBeforeDownload(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	s, _ := newStore(t, srv)
+	app := protocol.App{Kind: protocol.AppBundle, URL: srv.URL, SHA256: strings.Repeat("a", 64), Size: MaxBytes + zipOverhead + 1, Version: "1"}
+	if _, err := s.Install(t.Context(), app); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("want size refusal, got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatal("server was contacted")
+	}
+}
+
+func TestNewStoreRemovesTrash(t *testing.T) {
+	t.Parallel()
+	s, d := newStore(t, nil)
+	os.MkdirAll(filepath.Join(s.root, trashStem+"1-x", "sub"), 0o755)
+	if _, err := NewStore(d, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(s.root, trashStem+"1-x")); err == nil {
+		t.Fatal("trash not removed")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +38,7 @@ func (s *flaky) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.ignoreRang {
 		r.Header.Del("Range")
 	}
+	w.Header().Set("ETag", `"v1"`)
 	if first {
 		w.Header().Set("Content-Length", "65536")
 		w.WriteHeader(200)
@@ -178,5 +180,97 @@ func TestHTTPErrorKeepsNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(dst + PartSuffix); err == nil {
 		t.Fatal("partial file created for a 404")
+	}
+}
+
+// versioned serves content that changes between requests; the first response is cut.
+type versioned struct {
+	mu     sync.Mutex
+	n      int
+	bodies [][]byte
+	seen   []http.Header
+	noTag  bool
+}
+
+func (s *versioned) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	i := s.n
+	s.n++
+	s.seen = append(s.seen, r.Header.Clone())
+	s.mu.Unlock()
+	body := s.bodies[min(i, len(s.bodies)-1)]
+	if !s.noTag {
+		w.Header().Set("ETag", `"`+sum(body)[:8]+`"`)
+	}
+	if i == 0 {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(200)
+		w.Write(body[:len(body)/2])
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	http.ServeContent(w, r, "f", time.Time{}, bytes.NewReader(body))
+}
+
+func TestContentChangedBetweenAttemptsIsNotSpliced(t *testing.T) {
+	t.Parallel()
+	oldB := payload()
+	newB := bytes.Repeat([]byte("ZYXWVUTSRQPONMLK"), 4096)
+	h := &versioned{bodies: [][]byte{oldB, newB}}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	dst := filepath.Join(t.TempDir(), "out.bin")
+	// No expected hash, as for cached media.
+	if err := ToFile(t.Context(), srv.Client(), srv.URL, dst, "", 0); err == nil {
+		t.Fatal("cut download reported success")
+	}
+	if err := ToFile(t.Context(), srv.Client(), srv.URL, dst, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(dst)
+	if !bytes.Equal(got, newB) {
+		t.Fatal("file is not the new content")
+	}
+	if h.seen[1].Get("If-Range") == "" || h.seen[1].Get("Range") == "" {
+		t.Fatalf("resume lacked Range/If-Range: %v", h.seen[1])
+	}
+	if _, err := os.Stat(dst + MetaSuffix); err == nil {
+		t.Fatal("validator file left behind")
+	}
+}
+
+func TestNoValidatorNoHashStartsOver(t *testing.T) {
+	t.Parallel()
+	b := payload()
+	h := &versioned{bodies: [][]byte{b}, noTag: true}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	dst := filepath.Join(t.TempDir(), "out.bin")
+	ToFile(t.Context(), srv.Client(), srv.URL, dst, "", 0)
+	if err := ToFile(t.Context(), srv.Client(), srv.URL, dst, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if h.seen[1].Get("Range") != "" {
+		t.Fatalf("resumed without any way to tell the content is unchanged: %v", h.seen[1])
+	}
+	got, _ := os.ReadFile(dst)
+	if !bytes.Equal(got, b) {
+		t.Fatal("content differs")
+	}
+}
+
+func TestNoValidatorWithHashStillResumes(t *testing.T) {
+	t.Parallel()
+	b := payload()
+	h := &versioned{bodies: [][]byte{b}, noTag: true}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	dst := filepath.Join(t.TempDir(), "out.bin")
+	ToFile(t.Context(), srv.Client(), srv.URL, dst, sum(b), 0)
+	if err := ToFile(t.Context(), srv.Client(), srv.URL, dst, sum(b), 0); err != nil {
+		t.Fatal(err)
+	}
+	if h.seen[1].Get("Range") == "" || h.seen[1].Get("If-Range") != "" {
+		t.Fatalf("want Range without If-Range: %v", h.seen[1])
 	}
 }

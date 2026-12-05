@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"withmestra.com/agent/internal/diskfree"
 	"withmestra.com/agent/state"
 )
 
@@ -232,20 +233,24 @@ func TestStartupRemovesUnlistedAndTruncatedFiles(t *testing.T) {
 			t.Fatalf("%s not removed", p)
 		}
 	}
-	if _, err := os.Stat(part); err != nil {
-		t.Fatal("partial download should be kept for resuming")
+	if _, err := os.Stat(part); err == nil {
+		t.Fatal("abandoned partial download not removed")
 	}
 }
 
-func TestDefaultMaxIsPositive(t *testing.T) {
+func TestDefaultCapCountsCachedFiles(t *testing.T) {
 	t.Parallel()
-	n, err := DefaultMax(t.TempDir())
-	if err != nil || n <= 0 {
-		t.Fatalf("DefaultMax = %d, %v", n, err)
-	}
-	d, _ := state.Open(filepath.Join(t.TempDir(), "s"))
-	if _, err := New(d, nil, 0); err != nil {
+	srv := media(t)
+	c, d := open(t, srv, 100000)
+	c.Add(t.Context(), srv.URL+"/a")
+	c2, err := New(d, srv.Client(), 0)
+	if err != nil {
 		t.Fatal(err)
+	}
+	free, _ := diskfree.Avail(c2.dir)
+	// Free space moves a little between the two reads; the cached 1000 bytes must be in the sum.
+	if c2.max <= 0 || c2.max < (free+1000)/2-1<<20 || c2.max > (free+1000)/2+1<<20 {
+		t.Fatalf("cap %d, free %d", c2.max, free)
 	}
 }
 

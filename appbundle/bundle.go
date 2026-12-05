@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 
+	"withmestra.com/agent/internal/diskfree"
 	"withmestra.com/agent/internal/fetch"
 	"withmestra.com/agent/protocol"
 	"withmestra.com/agent/state"
@@ -40,6 +41,11 @@ const (
 	metaFile    = "apps/current.json"
 	unpackStem  = ".unpack-"
 	downloadExt = ".zip"
+	trashStem   = ".trash-"
+
+	// zipOverhead is how much larger than MaxBytes a bundle's zip may be:
+	// incompressible content plus the archive's own headers.
+	zipOverhead = 16 << 20
 )
 
 var shaDir = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -77,7 +83,14 @@ type Store struct {
 	maxBytes int64
 	maxFiles int
 
-	mu sync.Mutex
+	// installMu serialises installs and holds nothing else up. mu guards
+	// current.json and the directory layout and is only held for short
+	// steps, never across a download or an unpack, because the local server
+	// calls Current for every request it serves.
+	installMu  sync.Mutex
+	mu         sync.Mutex
+	installing string // hash of the bundle being installed; prune leaves its files alone
+	trashSeq   int
 }
 
 // NewStore opens the store, removing scratch files an interrupted install
@@ -93,7 +106,7 @@ func NewStore(d *state.Dir, client *http.Client) (*Store, error) {
 	}
 	for _, e := range es {
 		n := e.Name()
-		if strings.HasPrefix(n, unpackStem) || strings.HasPrefix(n, ".tmp-") || strings.HasSuffix(n, downloadExt) {
+		if strings.HasPrefix(n, unpackStem) || strings.HasPrefix(n, trashStem) || strings.HasPrefix(n, ".tmp-") || strings.HasSuffix(n, downloadExt) {
 			os.RemoveAll(filepath.Join(s.root, n))
 		}
 	}
@@ -133,31 +146,55 @@ func (s *Store) Current() (dir string, version string) {
 
 // Install makes the bundle described by app the current one and returns its
 // directory. A bundle already on disk is not downloaded again.
+//
+// The current bundle is switched before anything shows it: the caller (the
+// agent) then asks the kiosk to show it and rolls back or marks the bundle
+// good depending on how that goes.
 func (s *Store) Install(ctx context.Context, app protocol.App) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.installMu.Lock()
+	defer s.installMu.Unlock()
 	if app.Kind != protocol.AppBundle {
 		return "", fmt.Errorf("appbundle: app kind %q is not a bundle", app.Kind)
 	}
 	if err := app.Validate(); err != nil {
 		return "", fmt.Errorf("appbundle: %w", err)
 	}
+	if app.Size > s.maxBytes+zipOverhead {
+		return "", fmt.Errorf("appbundle: bundle of %d bytes is larger than the %d byte limit", app.Size, s.maxBytes)
+	}
 	target := &ref{SHA256: app.SHA256, Version: app.Version}
 	final := s.dirOf(app.SHA256)
+
+	s.mu.Lock()
+	s.installing = app.SHA256
+	s.mu.Unlock()
+	finish := func() {
+		s.mu.Lock()
+		s.installing = ""
+		s.mu.Unlock()
+	}
 	if !s.complete(target) {
 		if err := s.fetchAndPlace(ctx, app, final); err != nil {
+			finish()
 			return "", err
 		}
 	}
+
+	s.mu.Lock()
 	m := s.load()
 	m.Current = target
 	if err := s.state.WriteJSON(metaFile, m); err != nil {
+		s.installing = ""
+		s.mu.Unlock()
 		return "", fmt.Errorf("appbundle: %w", err)
 	}
+	s.installing = ""
+	trash := s.pruneLocked(m)
+	s.mu.Unlock()
+	removeAll(trash)
 	if err := step("switched"); err != nil {
 		return "", err
 	}
-	s.prune(m)
 	return final, nil
 }
 
@@ -166,6 +203,15 @@ func (s *Store) fetchAndPlace(ctx context.Context, app protocol.App, final strin
 	os.RemoveAll(final)
 	zipPath := filepath.Join(s.root, app.SHA256+downloadExt)
 	os.Remove(zipPath)
+	if avail, err := diskfree.Avail(s.root); err == nil {
+		var have int64
+		if st, err := os.Stat(zipPath + fetch.PartSuffix); err == nil {
+			have = st.Size()
+		}
+		if need := app.Size - have; avail < need {
+			return fmt.Errorf("appbundle: not enough free disk space: need %d bytes, have %d", need, avail)
+		}
+	}
 	if _, _, err := fetch.Download(ctx, s.client, app.URL, zipPath, app.SHA256, app.Size); err != nil {
 		return fmt.Errorf("appbundle: %w", err)
 	}
@@ -205,52 +251,68 @@ func (s *Store) fetchAndPlace(ctx context.Context, app protocol.App, final strin
 	return step("placed")
 }
 
+// withMeta runs fn on the current metadata under mu. If fn reports changed,
+// the metadata is written and the bundles it no longer needs are deleted
+// after the lock is released.
+func (s *Store) withMeta(fn func(m *meta) (changed bool, err error)) error {
+	var trash []string
+	err := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		m := s.load()
+		changed, err := fn(&m)
+		if err != nil || !changed {
+			return err
+		}
+		if err := s.state.WriteJSON(metaFile, m); err != nil {
+			return fmt.Errorf("appbundle: %w", err)
+		}
+		trash = s.pruneLocked(m)
+		return nil
+	}()
+	removeAll(trash)
+	return err
+}
+
 // MarkGood records that the bundle with this hash played well; it becomes the
 // version Rollback returns to.
 func (s *Store) MarkGood(sha string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m := s.load()
-	var r *ref
-	switch {
-	case m.Current != nil && m.Current.SHA256 == sha:
-		r = m.Current
-	case m.Good != nil && m.Good.SHA256 == sha:
-		r = m.Good
-	default:
-		r = &ref{SHA256: sha}
-	}
-	if !s.complete(r) {
-		return fmt.Errorf("appbundle: no installed bundle %q", sha)
-	}
-	m.Good = r
-	if err := s.state.WriteJSON(metaFile, m); err != nil {
-		return fmt.Errorf("appbundle: %w", err)
-	}
-	s.prune(m)
-	return nil
+	return s.withMeta(func(m *meta) (bool, error) {
+		r := &ref{SHA256: sha}
+		switch {
+		case m.Current != nil && m.Current.SHA256 == sha:
+			r = m.Current
+		case m.Good != nil && m.Good.SHA256 == sha:
+			r = m.Good
+		}
+		if !s.complete(r) {
+			return false, fmt.Errorf("appbundle: no installed bundle %q", sha)
+		}
+		m.Good = r
+		return true, nil
+	})
 }
 
 // Rollback makes the last good bundle current again. It reports false, with
 // no error, when there is no good bundle other than the current one.
 func (s *Store) Rollback() (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m := s.load()
-	if !s.complete(m.Good) || (m.Current != nil && m.Current.SHA256 == m.Good.SHA256) {
-		return false, nil
-	}
-	m.Current = m.Good
-	if err := s.state.WriteJSON(metaFile, m); err != nil {
-		return false, fmt.Errorf("appbundle: %w", err)
-	}
-	s.prune(m)
-	return true, nil
+	var done bool
+	err := s.withMeta(func(m *meta) (bool, error) {
+		if !s.complete(m.Good) || (m.Current != nil && m.Current.SHA256 == m.Good.SHA256) {
+			return false, nil
+		}
+		m.Current = m.Good
+		done = true
+		return true, nil
+	})
+	return done, err
 }
 
-// prune deletes every bundle, download and scratch file except the current
-// and last good bundles. Best effort: a leftover is retried next time.
-func (s *Store) prune(m meta) {
+// pruneLocked moves every bundle, download and scratch file except the
+// current and last good bundles (and the files of an install in progress)
+// out of the way and returns the moved paths for removeAll. Renaming is
+// quick; deleting a large bundle is not, and must not hold mu.
+func (s *Store) pruneLocked(m meta) []string {
 	keep := map[string]bool{"current.json": true}
 	for _, r := range []*ref{m.Current, m.Good} {
 		if r != nil {
@@ -259,12 +321,30 @@ func (s *Store) prune(m meta) {
 	}
 	es, err := os.ReadDir(s.root)
 	if err != nil {
-		return
+		return nil
 	}
+	var trash []string
 	for _, e := range es {
-		if !keep[e.Name()] {
-			os.RemoveAll(filepath.Join(s.root, e.Name()))
+		n := e.Name()
+		if keep[n] || strings.HasPrefix(n, trashStem) {
+			continue
 		}
+		if s.installing != "" && (strings.HasPrefix(n, s.installing) || strings.HasPrefix(n, unpackStem)) {
+			continue
+		}
+		s.trashSeq++
+		dst := filepath.Join(s.root, fmt.Sprintf("%s%d-%s", trashStem, s.trashSeq, n))
+		if os.Rename(filepath.Join(s.root, n), dst) == nil {
+			trash = append(trash, dst)
+		}
+	}
+	return trash
+}
+
+// removeAll deletes paths, best effort; leftovers are removed when the store is next opened.
+func removeAll(paths []string) {
+	for _, p := range paths {
+		os.RemoveAll(p)
 	}
 }
 
@@ -295,6 +375,7 @@ func unzip(src, dst string, maxBytes int64, maxFiles int) error {
 		return fmt.Errorf("bundle has more than %d entries", maxFiles)
 	}
 	seen := make(map[string]bool, len(zr.File))
+	dirs := map[string]bool{dst: true}
 	var total int64
 	for _, f := range zr.File {
 		name, err := cleanName(f.Name)
@@ -310,19 +391,29 @@ func unzip(src, dst string, maxBytes int64, maxFiles int) error {
 			return fmt.Errorf("entry %q is not a regular file or directory", f.Name)
 		}
 		out := filepath.Join(dst, filepath.FromSlash(name))
+		mk := filepath.Dir(out)
 		if isDir {
-			if err := os.MkdirAll(out, 0o755); err != nil {
-				return err
-			}
-			continue
+			mk = out
 		}
-		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		if err := os.MkdirAll(mk, 0o755); err != nil {
 			return err
+		}
+		for d := mk; !dirs[d]; d = filepath.Dir(d) {
+			dirs[d] = true
+		}
+		if isDir {
+			continue
 		}
 		n, err := extract(f, out, maxBytes-total)
 		total += n
 		if err != nil {
 			return fmt.Errorf("entry %q: %w", f.Name, err)
+		}
+	}
+	// Flush every directory, so the names of the files in them survive a power cut.
+	for d := range dirs {
+		if err := syncDir(d); err != nil {
+			return err
 		}
 	}
 	return nil
