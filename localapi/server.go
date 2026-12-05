@@ -123,24 +123,29 @@ func (s *Server) Token() string {
 	return s.token
 }
 
-// SetTimeZone sets the IANA zone name (settings.timezone) that GET /api/v1/time reports. An empty or unknown
-// name means the device's own zone is reported instead.
+// SetTimeZone sets the IANA zone name (settings.timezone) that GET /api/v1/time reports. An empty, unknown or
+// "Local" name means the device's own zone is reported instead. The name is checked once, here.
 func (s *Server) SetTimeZone(name string) {
+	if name == "Local" {
+		name = ""
+	}
+	if name != "" {
+		if _, err := time.LoadLocation(name); err != nil {
+			name = ""
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.timeZone = name
 }
 
-// zoneName is the zone GET /api/v1/time reports: the configured one if it is a real zone, else the device's,
-// else "".
+// zoneName is the zone GET /api/v1/time reports: the configured one, else the device's, else "".
 func (s *Server) zoneName(now time.Time) string {
 	s.mu.Lock()
 	name := s.timeZone
 	s.mu.Unlock()
 	if name != "" {
-		if _, err := time.LoadLocation(name); err == nil {
-			return name
-		}
+		return name
 	}
 	if s.opts.SystemZone != nil {
 		return s.opts.SystemZone()
@@ -160,8 +165,11 @@ func systemZone(now time.Time) string {
 		}
 	}
 	if target, err := os.Readlink("/etc/localtime"); err == nil {
-		if _, after, ok := strings.Cut(target, "zoneinfo/"); ok && after != "" {
-			return after
+		if _, after, ok := strings.Cut(target, "zoneinfo/"); ok {
+			after = strings.TrimPrefix(strings.TrimPrefix(after, "posix/"), "right/")
+			if _, err := time.LoadLocation(after); err == nil && after != "" && after != "Local" {
+				return after
+			}
 		}
 	}
 	return ""

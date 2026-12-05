@@ -215,7 +215,7 @@ against the signed config, and refuses it if either differs. Switching the app i
 | --- | --- |
 | `heartbeat_s` | seconds between heartbeats, 15 to 600; absent or 0 means 60 |
 | `volume` | 0 to 100, or `null` to leave the volume alone |
-| `timezone` | an IANA zone name such as `Europe/Paris`; empty leaves the system's |
+| `timezone` | an IANA zone name such as `Europe/Paris` or `UTC` (`Local` is refused); empty leaves the system's |
 | `on_off` | up to 32 windows `{"days": "mon,tue", "on": "07:00", "off": "22:00"}`: `days` is a comma list of `mon tue wed thu fri sat sun` (empty means every day, none may repeat); `on` and `off` are 24-hour `HH:MM` local times and differ; an `off` earlier than `on` ends the next day |
 | `panel` | how to reach the display panel, below |
 

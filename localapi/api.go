@@ -252,8 +252,9 @@ func (s *Server) cacheFile(w http.ResponseWriter, r *http.Request, id string) {
 	s.sendCached(w, r, id)
 }
 
-// servePublicCache serves /cache/{id} without a token, so a <video src> can use it. The id is unguessable
-// X
+// servePublicCache serves /cache/{id} without a token, so a <video src> can use it. The id is
+// derived from the media URL and is not a secret: a page that knows the URL can read the cached copy. Only cached
+// files can be reached and there is no listing.
 func (s *Server) servePublicCache(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, "GET, HEAD")

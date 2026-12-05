@@ -33,6 +33,7 @@ func TestSettingsValidate(t *testing.T) {
 		{"volume 101", Settings{Volume: ip(101)}, false},
 		{"volume -1", Settings{Volume: ip(-1)}, false},
 		{"zone", Settings{Timezone: "Australia/Sydney"}, true},
+		{"zone Local", Settings{Timezone: "Local"}, false},
 		{"zone UTC", Settings{Timezone: "UTC"}, true},
 		{"zone traversal", Settings{Timezone: "../etc/passwd"}, false},
 		{"zone space", Settings{Timezone: "Not A Zone"}, false},

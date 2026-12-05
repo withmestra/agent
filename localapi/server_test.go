@@ -1013,6 +1013,10 @@ func TestTimeZoneReported(t *testing.T) {
 	if got := zone(e); got != "UTC" {
 		t.Fatalf("unknown zone %q", got)
 	}
+	e.srv.SetTimeZone("Local")
+	if got := zone(e); got != "UTC" {
+		t.Fatalf("configured Local reported as %q", got)
+	}
 	e.srv.SetTimeZone("")
 	if got := zone(e); got != "UTC" {
 		t.Fatalf("cleared zone %q", got)

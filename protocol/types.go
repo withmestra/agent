@@ -318,6 +318,9 @@ func (s Settings) Validate() error {
 	if s.Volume != nil && (*s.Volume < 0 || *s.Volume > 100) {
 		return fmt.Errorf("volume: %d is outside 0..100", *s.Volume)
 	}
+	if s.Timezone == "Local" {
+		return fmt.Errorf(`timezone: "Local" is not an IANA zone name; use a name such as Europe/Paris or UTC`)
+	}
 	if s.Timezone != "" && (len(s.Timezone) > 64 || !zonePattern.MatchString(s.Timezone)) {
 		return fmt.Errorf("timezone: %q is not a zone name such as Europe/Paris", s.Timezone)
 	}

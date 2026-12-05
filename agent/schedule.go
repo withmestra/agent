@@ -48,7 +48,9 @@ func NewSchedule(zone string, windows []protocol.OnOff, fallback *time.Location)
 		loc = time.Local
 	}
 	var zerr error
-	if zone != "" {
+	if zone == "Local" {
+		zerr = fmt.Errorf("timezone %q is not an IANA zone name; using the system's", zone)
+	} else if zone != "" {
 		l, err := time.LoadLocation(zone)
 		if err != nil {
 			zerr = fmt.Errorf("timezone %q: %w; using the system's", zone, err)
