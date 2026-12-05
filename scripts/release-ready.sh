@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Runs the scrub, then fails while any TODO(owner) placeholder remains.
 set -u
 cd "$(dirname "$0")/.."

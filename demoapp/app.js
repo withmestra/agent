@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // A page that calls every device API of Mestra Agent and shows what comes back. No build step, no libraries,
 // no requests to anything but the agent on this machine.
 "use strict";

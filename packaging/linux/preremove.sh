@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # Runs before the package is removed. An upgrade keeps the units running (the new package restarts them).
 set -e
 case "$1" in

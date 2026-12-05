@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Fails if the repository mentions anything internal to the company that
 # published it: issue numbers, planning ids, local paths, or private module paths.
 # Portable: plain grep, works on macOS and Linux.

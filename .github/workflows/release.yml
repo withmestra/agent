@@ -14,10 +14,14 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
+      - name: Scrub
+        run: scripts/scrub.sh
       - name: Test
         run: |
           go vet ./...
+          go vet -tags e2e ./e2e
           go test ./...
+          go test -tags e2e ./e2e
       - name: Build
         env:
           TAG: ${{ github.ref_name }}

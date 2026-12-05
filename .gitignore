@@ -1,2 +1,6 @@
 .superpowers/
 *.pid
+dist/
+*.test
+coverage.*
+.DS_Store

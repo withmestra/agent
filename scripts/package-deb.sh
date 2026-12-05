@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Builds the .deb for one architecture.
 #
 #   scripts/package-deb.sh VERSION ARCH [OUT_DIR]

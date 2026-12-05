@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
 # Runs after the package is unpacked. It makes the kiosk user and enables the agent. It never changes the boot
 # target: `mestra-agent setup --kiosk` does that, when the operator asks.
 set -e
@@ -26,10 +27,9 @@ case "$1" in
             if [ -z "$2" ]; then
                 systemctl enable mestra-agent.service || true
             fi
-            # A machine that has been set up (it has a server address) runs the new version at once. A fresh
-            # install waits for `mestra-agent setup --server URL`.
-            # (not when the operator has disabled it)
-        if [ -f /etc/mestra-agent/agent.env ] && systemctl is-enabled --quiet mestra-agent.service; then
+            # A machine that has been set up (it has a server address) runs the new version at once, unless the
+            # operator has disabled the service. A fresh install waits for `mestra-agent setup --server URL`.
+            if [ -f /etc/mestra-agent/agent.env ] && systemctl is-enabled --quiet mestra-agent.service; then
                 systemctl restart mestra-agent.service || true
             fi
         fi
