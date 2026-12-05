@@ -50,7 +50,16 @@ const (
 	// bundle counts as good.
 	defaultGoodAfter = 3
 	seenMax          = 256
-	errorMax         = 512
+	// commandBudget is how long one round may spend running commands. Commands left over wait for the next
+	// round, so a run of slow commands cannot stop the heartbeats for long.
+	commandBudget = 5 * time.Minute
+	backlogMax    = 64
+	// installBackoffFirst and installBackoffMax bound the wait before an install that failed is tried again; the
+	// wait doubles with each failure of the same bundle.
+	installBackoffFirst = 30 * time.Second
+	installBackoffMax   = time.Hour
+	versionHashLen      = 12
+	errorMax            = 512
 )
 
 // Options configure an Agent. Client, State, Local, Ops and Kiosk are required.
@@ -106,7 +115,15 @@ type Agent struct {
 	// appMu guards the app fields below (want, haveWant, origin, settleSHA, settleLeft, rolledBack) and
 	// serialises showing an app: applyApp (on the loop's goroutine) and Rollback (the watchdog's). It is held
 	// across a bundle download, so it is kept apart from mu, which the status readers take.
-	appMu sync.Mutex
+	appMu  sync.Mutex
+	inst   *installJob // the bundle install in progress, if any
+	fail   installFail // the bundle whose install last failed
+	runCtx context.Context
+
+	wakeMu sync.Mutex
+	wakeFn context.CancelFunc // ends the loop's current sleep
+
+	backlog []protocol.Command // commands the round's time budget left for the next round
 
 	// Loop state: touched only by Run's goroutine, except the app fields guarded by appMu.
 	cfg        protocol.Config
@@ -258,13 +275,16 @@ func (a *Agent) Rollback(ctx context.Context) (bool, error) {
 	a.rolledBack = a.want
 	a.settleSHA = ""
 	a.origin = ""
+	a.cancelInstallLocked() // an install of the bundle that was rolled back must not switch it back
 	a.o.Local.SetAppOrigin("")
-	if err := a.o.Kiosk.Show(ctx, a.o.Local.AppURL(protocol.App{Kind: protocol.AppBundle})); err != nil {
+	dir, version := a.o.Bundles.Current()
+	sha := filepath.Base(dir)
+	back := protocol.App{Kind: protocol.AppBundle, SHA256: sha, Version: version}
+	if err := a.o.Kiosk.Show(ctx, a.bundleURL(back)); err != nil {
 		return true, fmt.Errorf("agent: show the previous app: %w", err)
 	}
-	dir, version := a.o.Bundles.Current()
 	a.mu.Lock()
-	a.applied = protocol.App{Kind: protocol.AppBundle, SHA256: filepath.Base(dir), Version: version}
+	a.applied = back
 	a.mu.Unlock()
 	return true, nil
 }
@@ -306,6 +326,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.started = a.now()
 	a.log.Info("agent started", "version", Version)
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	a.appMu.Lock()
+	a.runCtx = ctx
+	a.appMu.Unlock()
+	defer a.stopInstall() // an install must not outlive Run
 
 	if a.o.Local.AppURL(protocol.App{Kind: protocol.AppBundle}) == "" {
 		if _, err := a.o.Local.Start(ctx); err != nil {
@@ -328,6 +354,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				return a.fatal
 			}
 		}
+		a.applyApp(ctx) // picks up an install that finished, and retries one that failed once its wait is over
 		a.applyVolume(ctx)
 		a.applySchedule(ctx)
 
@@ -339,12 +366,39 @@ func (a *Agent) Run(ctx context.Context) error {
 		if t := a.sched.Next(now); !t.IsZero() && t.Before(wake) {
 			wake = t
 		}
-		if err := a.o.Sleep(ctx, max(wake.Sub(now), 0)); err != nil {
+		sctx, wakeUp := context.WithCancel(ctx)
+		a.setWake(wakeUp)
+		if a.installReady() {
+			wakeUp() // it finished since applyApp looked
+		}
+		err := a.o.Sleep(sctx, max(wake.Sub(now), 0))
+		a.setWake(nil)
+		woken := sctx.Err() != nil
+		wakeUp()
+		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return err
+			if !woken {
+				return err
+			}
 		}
+	}
+}
+
+func (a *Agent) setWake(f context.CancelFunc) {
+	a.wakeMu.Lock()
+	a.wakeFn = f
+	a.wakeMu.Unlock()
+}
+
+// wake ends the loop's sleep early.
+func (a *Agent) wake() {
+	a.wakeMu.Lock()
+	f := a.wakeFn
+	a.wakeMu.Unlock()
+	if f != nil {
+		f()
 	}
 }
 
@@ -512,20 +566,104 @@ func (a *Agent) applyApp(ctx context.Context) {
 	a.applyAppLocked(ctx)
 }
 
+// installJob is a bundle install running in the background, so a download that takes minutes stops neither
+// the heartbeats nor the display schedule.
+type installJob struct {
+	app      protocol.App
+	cancel   context.CancelFunc
+	finished chan struct{} // closed when the install ends; err is set before
+	err      error
+}
+
+// installFail remembers the bundle whose install last failed and when to try again.
+type installFail struct {
+	key     string // the bundle's hash and address: another address for the same hash is a fresh start
+	n       int
+	retryAt time.Time
+}
+
+func (a *Agent) installReady() bool {
+	a.appMu.Lock()
+	j := a.inst
+	a.appMu.Unlock()
+	if j == nil {
+		return false
+	}
+	select {
+	case <-j.finished:
+		return true
+	default:
+		return false
+	}
+}
+
+// cancelInstallLocked abandons the install in progress. Its result is dropped.
+func (a *Agent) cancelInstallLocked() {
+	if a.inst != nil {
+		a.inst.cancel()
+		a.inst = nil
+		a.clearErr("app")
+	}
+}
+
+// stopInstall cancels the install in progress and waits for it to end.
+func (a *Agent) stopInstall() {
+	a.appMu.Lock()
+	j := a.inst
+	a.cancelInstallLocked()
+	a.appMu.Unlock()
+	if j != nil {
+		<-j.finished
+	}
+}
+
+// startInstallLocked begins installing app in the background.
+func (a *Agent) startInstallLocked(app protocol.App) {
+	ictx, cancel := context.WithCancel(a.runCtx)
+	j := &installJob{app: app, cancel: cancel, finished: make(chan struct{})}
+	a.inst = j
+	a.setErr("app", fmt.Errorf("installing app %s", app.Version))
+	go func() {
+		_, j.err = a.o.Bundles.Install(ictx, app)
+		cancel()
+		close(j.finished)
+		a.wake()
+	}()
+}
+
+// bundleURL is the address that shows the installed bundle. The query carries the start of the bundle's hash, so
+// every version is a different address and showing it always loads the new files.
+func (a *Agent) bundleURL(app protocol.App) string {
+	u := a.o.Local.AppURL(app)
+	if u == "" || app.SHA256 == "" {
+		return u
+	}
+	base, frag, _ := strings.Cut(u, "#")
+	base += "?v=" + app.SHA256[:min(versionHashLen, len(app.SHA256))]
+	if frag != "" {
+		base += "#" + frag
+	}
+	return base
+}
+
 // applyAppLocked is applyApp with appMu held. The old app stays on screen until the new one is ready: a bundle
-// is downloaded and installed first, and a failure leaves everything as it was and is tried again at the next
-// heartbeat. It reports whether it showed a new app.
+// is installed in the background first, and a failure leaves everything as it was and is tried again after a
+// wait that grows with each failure. It reports whether it showed a new app.
 func (a *Agent) applyAppLocked(ctx context.Context) (switched bool) {
 	a.mu.Lock()
 	applied := a.applied
 	a.mu.Unlock()
 	if a.haveWant && sameApp(a.want, applied) && applied.Kind != "" {
+		a.cancelInstallLocked()
 		a.clearErr("app")
 	}
 	if !a.haveWant || (applied.Kind != "" && sameApp(a.want, applied)) || (a.rolledBack.Kind != "" && a.want == a.rolledBack) {
 		return false
 	}
 	app := a.want
+	if a.inst != nil && !sameApp(a.inst.app, app) {
+		a.cancelInstallLocked() // the config moved on
+	}
 	var target, origin string
 	switch app.Kind {
 	case protocol.AppBundle:
@@ -533,11 +671,46 @@ func (a *Agent) applyAppLocked(ctx context.Context) (switched bool) {
 			a.setErr("app", errors.New("this agent has no place to keep a bundle app"))
 			return false
 		}
-		if _, err := a.o.Bundles.Install(ctx, app); err != nil {
-			a.setErr("app", fmt.Errorf("install app: %w", err))
-			return false
+		key := app.SHA256 + " " + app.URL
+		if a.fail.key != key {
+			a.fail = installFail{} // another bundle, or the same one from another address: start over
 		}
-		target = a.o.Local.AppURL(app)
+		if a.inst == nil {
+			if dir, _ := a.o.Bundles.Current(); filepath.Base(dir) == app.SHA256 {
+				// Already on disk (a restart): switching to it needs no download, so do it now and show it
+				// at once, even with no network.
+				if _, err := a.o.Bundles.Install(ctx, app); err != nil {
+					a.setErr("app", fmt.Errorf("install app: %w", err))
+					return false
+				}
+			} else if a.now().Before(a.fail.retryAt) {
+				return false
+			} else {
+				a.startInstallLocked(app)
+				return false
+			}
+		} else {
+			select {
+			case <-a.inst.finished:
+			default:
+				return false // still installing
+			}
+			j := a.inst
+			a.inst = nil
+			if j.err != nil {
+				if a.runCtx.Err() != nil {
+					return false // Run is ending
+				}
+				a.fail.n++
+				a.fail.key = key
+				wait := min(installBackoffFirst<<min(a.fail.n-1, 20), installBackoffMax)
+				a.fail.retryAt = a.now().Add(wait)
+				a.setErr("app", fmt.Errorf("install app %s: %w; trying again in %v", app.Version, j.err, wait))
+				return false
+			}
+			a.fail = installFail{}
+		}
+		target = a.bundleURL(app)
 	case protocol.AppURL:
 		origin = app.URL
 		target = a.o.Local.AppURL(app)

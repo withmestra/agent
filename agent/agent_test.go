@@ -55,12 +55,13 @@ func (o *recOps) SetDisplayPower(ctx context.Context, on bool) error {
 }
 
 type fakeKiosk struct {
-	mu       sync.Mutex
-	shows    []string
-	restarts int
-	stops    int
-	dead     bool // Alive reports false
-	showErr  error
+	mu        sync.Mutex
+	shows     []string
+	restarts  int
+	stops     int
+	dead      bool // Alive reports false
+	onRestart func()
+	showErr   error
 }
 
 func (k *fakeKiosk) Show(_ context.Context, url string) error {
@@ -76,6 +77,9 @@ func (k *fakeKiosk) Restart(context.Context) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.restarts++
+	if k.onRestart != nil {
+		k.onRestart()
+	}
 	return nil
 }
 func (k *fakeKiosk) Alive(context.Context) (bool, error) {
@@ -105,10 +109,26 @@ func (k *fakeKiosk) count() int {
 
 // bundleHost serves two zipped apps over TLS.
 type bundleHost struct {
-	ts   *httptest.Server
-	fail atomic.Bool
-	apps map[string]protocol.App // "a" and "b"
+	ts      *httptest.Server
+	fail    atomic.Bool
+	apps    map[string]protocol.App // "a" and "b", "slow" (a, but its download stalls) and "bad" (a hash that does not match)
+	started chan struct{}           // a download of slow.zip began
+	release chan struct{}           // closed to let slow.zip finish
+	once    sync.Once
+	hits    sync.Map // file name -> *atomic.Int32
 }
+
+func (h *bundleHost) hit(name string) int32 {
+	c, _ := h.hits.LoadOrStore(name, new(atomic.Int32))
+	return c.(*atomic.Int32).Add(1)
+}
+
+func (h *bundleHost) count(name string) int32 {
+	c, _ := h.hits.LoadOrStore(name, new(atomic.Int32))
+	return c.(*atomic.Int32).Load()
+}
+
+func (h *bundleHost) letGo() { h.once.Do(func() { close(h.release) }) }
 
 func zipBytes(t *testing.T, body string) []byte {
 	t.Helper()
@@ -127,14 +147,33 @@ func zipBytes(t *testing.T, body string) []byte {
 
 func newBundleHost(t *testing.T) *bundleHost {
 	t.Helper()
-	h := &bundleHost{apps: map[string]protocol.App{}}
+	h := &bundleHost{apps: map[string]protocol.App{}, started: make(chan struct{}, 1), release: make(chan struct{})}
 	files := map[string][]byte{}
 	h.ts = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h.fail.Load() {
 			http.Error(w, "down", http.StatusInternalServerError)
 			return
 		}
-		z, ok := files[strings.TrimPrefix(r.URL.Path, "/")]
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		h.hit(name)
+		if name == "slow.zip" {
+			z := files["a.zip"]
+			w.Header().Set("Content-Length", fmt.Sprint(len(z)))
+			w.Write(z[:len(z)/2])
+			w.(http.Flusher).Flush()
+			select {
+			case h.started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-h.release:
+			case <-r.Context().Done():
+				return
+			}
+			w.Write(z[len(z)/2:])
+			return
+		}
+		z, ok := files[name]
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -142,6 +181,7 @@ func newBundleHost(t *testing.T) *bundleHost {
 		http.ServeContent(w, r, "app.zip", time.Time{}, bytes.NewReader(z))
 	}))
 	t.Cleanup(h.ts.Close)
+	t.Cleanup(h.letGo) // runs before the server is closed
 	for _, name := range []string{"a", "b"} {
 		z := zipBytes(t, "<html>app "+name+"</html>")
 		files[name+".zip"] = z
@@ -149,6 +189,11 @@ func newBundleHost(t *testing.T) *bundleHost {
 		h.apps[name] = protocol.App{Kind: protocol.AppBundle, URL: h.ts.URL + "/" + name + ".zip",
 			SHA256: hex.EncodeToString(sum[:]), Size: int64(len(z)), Version: "v-" + name}
 	}
+	slow, bad := h.apps["a"], h.apps["a"]
+	slow.URL = h.ts.URL + "/slow.zip"
+	bad.URL = h.ts.URL + "/bad.zip"
+	files["bad.zip"] = files["b.zip"]
+	h.apps["slow"], h.apps["bad"] = slow, bad
 	return h
 }
 
@@ -168,17 +213,20 @@ type loopRig struct {
 	host   *bundleHost
 	sleeps []time.Duration
 
-	down     atomic.Bool // every request is answered 503
-	unknown  atomic.Bool // every request is answered 401 unknown_device
-	override atomic.Pointer[string]
-	beats    atomic.Int32
-	posts    atomic.Int32
-	bodies   sync.Map // command id -> result body
+	waitInstall bool // a sleep waits for a running install, as a woken sleep would
+
+	down        atomic.Bool // every request is answered 503
+	unknown     atomic.Bool // every request is answered 401 unknown_device
+	failResults atomic.Bool // posting a command result is answered 503
+	override    atomic.Pointer[string]
+	beats       atomic.Int32
+	posts       atomic.Int32
+	bodies      sync.Map // command id -> result body
 }
 
 func newLoopRig(t *testing.T) *loopRig {
 	t.Helper()
-	r := &loopRig{t: t, clock: &fakeClock{t: epoch}, kiosk: &fakeKiosk{}, host: newBundleHost(t)}
+	r := &loopRig{t: t, waitInstall: true, clock: &fakeClock{t: epoch}, kiosk: &fakeKiosk{}, host: newBundleHost(t)}
 	r.srv = fakeserver.New(fakeserver.Options{Now: r.clock.Now})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch {
@@ -200,6 +248,10 @@ func newLoopRig(t *testing.T) *loopRig {
 				return
 			}
 		case strings.HasSuffix(req.URL.Path, "/result"):
+			if r.failResults.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			r.posts.Add(1)
 			b, _ := io.ReadAll(req.Body)
 			id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, protocol.BasePath+"/commands/"), "/result")
@@ -272,6 +324,16 @@ func (r *loopRig) run(a *Agent, sleeps int, hook func(n int)) error {
 	defer cancel()
 	n := 0
 	a.o.Sleep = func(ctx context.Context, d time.Duration) error {
+		if r.waitInstall {
+			// What a real sleep does when an install finishes: it is woken, and the app is shown.
+			a.appMu.Lock()
+			j := a.inst
+			a.appMu.Unlock()
+			if j != nil {
+				<-j.finished
+				a.applyApp(a.runCtx) // not ctx: the install's own wake-up has ended that one
+			}
+		}
 		n++
 		r.sleeps = append(r.sleeps, d)
 		if hook != nil {
@@ -518,7 +580,7 @@ func TestConfigChangeSwitchesTheApp(t *testing.T) {
 	if !strings.HasPrefix(shows[1], "https://cms.example.com/screen?x=1#mestra-agent=") {
 		t.Errorf("url app shown as %q", shows[1])
 	}
-	if !strings.HasPrefix(shows[2], "http://127.0.0.1:") || !strings.Contains(shows[2], "/app/index.html#mestra-agent=") {
+	if !strings.HasPrefix(shows[2], "http://127.0.0.1:") || !strings.Contains(shows[2], "/app/index.html?v=") {
 		t.Errorf("bundle app shown as %q", shows[2])
 	}
 	if got := a.CurrentApp().Kind; got != protocol.AppNone {
@@ -547,12 +609,12 @@ func TestFailedInstallKeepsTheOldAppAndRetries(t *testing.T) {
 	if r.kiosk.count() != before {
 		t.Fatalf("the screen changed while the download failed: %q", r.kiosk.shows)
 	}
-	if st := r.status(); !strings.Contains(st.LastError, "install app") || st.App.Kind != protocol.AppURL {
+	if st := r.status(); !strings.Contains(st.LastError, "app v-a") || st.App.Kind != protocol.AppURL {
 		t.Fatalf("status after a failed install = %+v", st)
 	}
 
 	r.host.fail.Store(false)
-	expectCanceled(t, r.run(a, 2, nil))
+	expectCanceled(t, r.run(a, 8, nil)) // long enough to outwait the backoff
 	if !strings.Contains(r.kiosk.last(), "/app/index.html") {
 		t.Fatalf("the bundle was not shown after the download recovered: %q", r.kiosk.shows)
 	}
@@ -624,7 +686,7 @@ func TestRollbackShowsTheLastGoodBundle(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Rollback = %v, %v", ok, err)
 	}
-	if _, v := a.o.Bundles.Current(); v != "v-a" || r.kiosk.count() != n+1 || !strings.Contains(r.kiosk.last(), "/app/index.html#") {
+	if _, v := a.o.Bundles.Current(); v != "v-a" || r.kiosk.count() != n+1 || !strings.Contains(r.kiosk.last(), "/app/index.html?v=") {
 		t.Fatalf("after rollback: current %q, shown %q", v, r.kiosk.shows)
 	}
 	// The config still names the bundle that was rolled back; the agent does not install it again, and the
@@ -681,7 +743,7 @@ func TestStartsFromTheStoredConfigWithoutANetwork(t *testing.T) {
 	r.dev.VolumeNow = 5
 	r.kiosk.shows = nil
 	expectCanceled(t, r.run(r.newAgent(), 3, nil))
-	if len(r.kiosk.shows) != 1 || !strings.Contains(r.kiosk.shows[0], "/app/index.html#") {
+	if len(r.kiosk.shows) != 1 || !strings.Contains(r.kiosk.shows[0], "/app/index.html?v=") {
 		t.Fatalf("shown %q", r.kiosk.shows)
 	}
 	if r.dev.VolumeNow != 30 {
@@ -1010,5 +1072,152 @@ func TestLogSurvivesBeingClosed(t *testing.T) {
 	l.Close()
 	if n, err := l.Write([]byte("x")); n != 1 || err != nil {
 		t.Fatalf("write after close = %d, %v", n, err)
+	}
+}
+
+func TestRebootIsNotRepeatedWhenItsResultWasLost(t *testing.T) {
+	t.Parallel()
+	r := newLoopRig(t)
+	reply := `{"commands":[{"id":"boot-1","action":"reboot"}],"config_etag":"x"}`
+	r.override.Store(&reply)
+	r.failResults.Store(true)
+	expectCanceled(t, r.run(r.newAgent(), 1, nil))
+	if r.dev.Rebooted != 1 {
+		t.Fatalf("rebooted %d times", r.dev.Rebooted)
+	}
+	if _, ok := r.bodies.Load("boot-1"); ok {
+		t.Fatal("the result got through")
+	}
+
+	// After the boot the server delivers the same command again.
+	r.failResults.Store(false)
+	expectCanceled(t, r.run(r.newAgent(), 1, nil))
+	if r.dev.Rebooted != 1 {
+		t.Fatalf("rebooted %d times, want one in all", r.dev.Rebooted)
+	}
+	b, ok := r.bodies.Load("boot-1")
+	if !ok || !strings.Contains(b.(string), `"ok":true`) {
+		t.Fatalf("result = %v", b)
+	}
+}
+
+func TestFailedRebootMayBeTriedAgain(t *testing.T) {
+	t.Parallel()
+	r := newLoopRig(t)
+	reply := `{"commands":[{"id":"boot-2","action":"reboot"}],"config_etag":"x"}`
+	r.override.Store(&reply)
+	r.dev.Err = errors.New("no permission")
+	expectCanceled(t, r.run(r.newAgent(), 1, nil))
+	if _, err := os.Stat(r.dir.Path(RebootFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the reboot record stayed after a reboot that did not happen: %v", err)
+	}
+	r.dev.Err = nil
+	expectCanceled(t, r.run(r.newAgent(), 1, nil))
+	if r.dev.Rebooted != 1 {
+		t.Fatalf("rebooted %d times", r.dev.Rebooted)
+	}
+}
+
+func TestInstallDoesNotStopHeartbeatsOrTheSchedule(t *testing.T) {
+	t.Parallel()
+	r := newLoopRig(t)
+	r.waitInstall = false
+	utc := time.UTC
+	r.clock.t = time.Date(2030, 3, 5, 21, 0, 0, 0, utc)
+	r.set(r.host.apps["slow"], protocol.Settings{HeartbeatS: 600, Timezone: "UTC", OnOff: []protocol.OnOff{{On: "07:00", Off: "22:00"}}})
+	a := r.newAgent()
+	var beatsBefore int32
+	err := r.run(a, 10, func(n int) {
+		switch n {
+		case 1:
+			<-r.host.started // the download is under way and held
+		case 8:
+			beatsBefore = r.beats.Load()
+			if r.kiosk.count() != 0 {
+				t.Errorf("something was shown before the bundle arrived: %q", r.kiosk.shows)
+			}
+			r.host.letGo()
+			r.waitInstall = true
+		}
+	})
+	expectCanceled(t, err)
+	if beatsBefore < 8 {
+		t.Errorf("only %d heartbeats while the install was held", beatsBefore)
+	}
+	if len(r.dev.powers) != 2 || r.dev.powers[1].on || !r.dev.powers[1].at.Equal(time.Date(2030, 3, 5, 22, 0, 0, 0, utc)) {
+		t.Errorf("display switches = %+v, want on at start and off at 22:00 while the install was held", r.dev.powers)
+	}
+	if !strings.Contains(r.kiosk.last(), "/app/index.html?v=") {
+		t.Errorf("the bundle was not shown once it arrived: %q", r.kiosk.shows)
+	}
+}
+
+func TestBundleThatFailsItsHashIsNotFetchedEveryHeartbeat(t *testing.T) {
+	t.Parallel()
+	r := newLoopRig(t)
+	r.set(r.host.apps["bad"], protocol.Settings{HeartbeatS: 15})
+	a := r.newAgent()
+	expectCanceled(t, r.run(a, 20, nil))
+	// Attempts at 0 s, 30 s, 90 s and 210 s of the 285 s: the wait doubles each time.
+	if got := r.host.count("bad.zip"); got != 4 {
+		t.Fatalf("bad.zip fetched %d times in 20 heartbeats, want 4", got)
+	}
+	if !strings.Contains(a.LastError(), "trying again") || r.kiosk.count() != 0 {
+		t.Fatalf("LastError %q, shown %q", a.LastError(), r.kiosk.shows)
+	}
+	// A different bundle in the config starts over at once.
+	r.set(r.host.apps["a"], protocol.Settings{HeartbeatS: 15})
+	expectCanceled(t, r.run(a, 3, nil))
+	if !strings.Contains(r.kiosk.last(), "/app/index.html?v=") || a.LastError() != "" {
+		t.Fatalf("after a good bundle: LastError %q, shown %q", a.LastError(), r.kiosk.shows)
+	}
+}
+
+func TestVersionsHaveDifferentAddresses(t *testing.T) {
+	t.Parallel()
+	r := newLoopRig(t)
+	r.set(r.host.apps["a"], protocol.Settings{})
+	a := r.newAgent()
+	expectCanceled(t, r.run(a, 2, func(n int) {
+		if n == 1 {
+			r.set(r.host.apps["b"], protocol.Settings{})
+		}
+	}))
+	if len(r.kiosk.shows) != 2 {
+		t.Fatalf("shown %q", r.kiosk.shows)
+	}
+	u0, _, _ := strings.Cut(r.kiosk.shows[0], "#")
+	u1, _, _ := strings.Cut(r.kiosk.shows[1], "#")
+	if u0 == u1 || !strings.Contains(u0, "?v="+r.host.apps["a"].SHA256[:12]) {
+		t.Fatalf("addresses %q and %q", u0, u1)
+	}
+}
+
+func TestCommandsHaveATimeBudget(t *testing.T) {
+	t.Parallel()
+	r := newLoopRig(t)
+	r.kiosk.onRestart = func() { r.clock.Add(2 * time.Minute) }
+	var sb strings.Builder
+	sb.WriteString(`{"commands":[`)
+	for i := 1; i <= 5; i++ {
+		if i > 1 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `{"id":"s%d","action":"restart_app"}`, i)
+	}
+	sb.WriteString(`],"config_etag":"x"}`)
+	reply := sb.String()
+	r.override.Store(&reply) // the server delivers all five again every round, as one with no results would
+	var afterFirst int
+	expectCanceled(t, r.run(r.newAgent(), 3, func(n int) {
+		if n == 1 {
+			afterFirst = r.kiosk.restarts
+		}
+	}))
+	if afterFirst != 3 {
+		t.Fatalf("%d commands ran in the first round, want 3 (2 minutes each, 5 minute budget)", afterFirst)
+	}
+	if r.kiosk.restarts != 5 {
+		t.Fatalf("%d restarts in all, want each command once", r.kiosk.restarts)
 	}
 }
