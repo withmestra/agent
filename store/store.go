@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -113,8 +114,22 @@ func (s *Store) Delete(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := os.Remove(s.state.Path(s.file(key)))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("store: %w", err)
+	}
+	// Flush the removal so a power cut cannot bring the value back. Windows cannot open a directory to sync it.
+	if runtime.GOOS != "windows" {
+		dir, err := os.Open(s.state.Path("store"))
+		if err != nil {
+			return fmt.Errorf("store: %w", err)
+		}
+		defer dir.Close()
+		if err := dir.Sync(); err != nil {
+			return fmt.Errorf("store: %w", err)
+		}
 	}
 	return nil
 }

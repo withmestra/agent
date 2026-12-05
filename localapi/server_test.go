@@ -991,3 +991,63 @@ func TestOfflineURL(t *testing.T) {
 		t.Fatal("no code, no code parameter")
 	}
 }
+
+func TestTimeZoneReported(t *testing.T) {
+	t.Parallel()
+	zone := func(e *env) string {
+		var v struct{ Timezone string }
+		json.Unmarshal([]byte(wantStatus(t, e.do(t, "GET", "/api/v1/time", nil), 200)), &v)
+		return v.Timezone
+	}
+	e := setup(t, false, "")
+	// Nothing configured: the clock's zone (UTC in this test).
+	if got := zone(e); got != "UTC" {
+		t.Fatalf("default zone %q", got)
+	}
+	e.srv.SetTimeZone("Australia/Sydney")
+	if got := zone(e); got != "Australia/Sydney" {
+		t.Fatalf("configured zone %q", got)
+	}
+	// An unknown configured zone falls back to the device's.
+	e.srv.SetTimeZone("Not/AZone")
+	if got := zone(e); got != "UTC" {
+		t.Fatalf("unknown zone %q", got)
+	}
+	e.srv.SetTimeZone("")
+	if got := zone(e); got != "UTC" {
+		t.Fatalf("cleared zone %q", got)
+	}
+}
+
+func TestTimeZoneUnresolvableIsEmpty(t *testing.T) {
+	t.Parallel()
+	s := New(Options{Ops: device.NewFake(), SystemZone: func() string { return "" }})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	base, err := s.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("GET", base+"/api/v1/time", nil)
+	req.Header.Set("Authorization", "Bearer "+s.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var v struct{ Timezone *string }
+	json.NewDecoder(resp.Body).Decode(&v)
+	if v.Timezone == nil || *v.Timezone != "" {
+		t.Fatalf("timezone %v, want empty string", v.Timezone)
+	}
+}
+
+func TestSystemZoneNeverLocal(t *testing.T) {
+	t.Parallel()
+	if got := systemZone(time.Now()); got == "Local" {
+		t.Fatal("systemZone returned Local")
+	}
+	if got := systemZone(time.Now().In(time.FixedZone("X", 0))); got != "X" {
+		t.Fatalf("got %q", got)
+	}
+}

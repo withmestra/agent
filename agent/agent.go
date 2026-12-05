@@ -430,6 +430,7 @@ func (a *Agent) applyConfig(ctx context.Context, cfg protocol.Config) {
 	prev, had := a.cfg, a.haveCfg
 	a.cfg, a.haveCfg = cfg, true
 	s := cfg.Settings
+	a.o.Local.SetTimeZone(s.Timezone)
 
 	if !had || prev.Settings.Timezone != s.Timezone || !reflect.DeepEqual(prev.Settings.OnOff, s.OnOff) || a.sched == nil {
 		sched, err := NewSchedule(s.Timezone, s.OnOff, time.Local)

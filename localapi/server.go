@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +57,9 @@ type Options struct {
 	AppOrigin string
 	// Now is the clock for GET /api/v1/time. Default time.Now.
 	Now func() time.Time
+	// SystemZone names the zone the device is using when no zone has been configured with SetTimeZone. Default:
+	// the zone of Now's location, the TZ variable, or /etc/localtime. It returns "" when it cannot tell.
+	SystemZone func() string
 }
 
 // Server is the local server.
@@ -68,6 +72,7 @@ type Server struct {
 	base      string // http://127.0.0.1:<port>
 	port      string
 	appOrigin string
+	timeZone  string
 	started   bool
 }
 
@@ -116,6 +121,50 @@ func (s *Server) Token() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.token
+}
+
+// SetTimeZone sets the IANA zone name (settings.timezone) that GET /api/v1/time reports. An empty or unknown
+// name means the device's own zone is reported instead.
+func (s *Server) SetTimeZone(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.timeZone = name
+}
+
+// zoneName is the zone GET /api/v1/time reports: the configured one if it is a real zone, else the device's,
+// else "".
+func (s *Server) zoneName(now time.Time) string {
+	s.mu.Lock()
+	name := s.timeZone
+	s.mu.Unlock()
+	if name != "" {
+		if _, err := time.LoadLocation(name); err == nil {
+			return name
+		}
+	}
+	if s.opts.SystemZone != nil {
+		return s.opts.SystemZone()
+	}
+	return systemZone(now)
+}
+
+// systemZone names the zone the device is using, or "" when it cannot be resolved to a name.
+func systemZone(now time.Time) string {
+	if n := now.Location().String(); n != "Local" && n != "" {
+		return n
+	}
+	if tz := os.Getenv("TZ"); tz != "" {
+		tz = strings.TrimPrefix(tz, ":")
+		if _, err := time.LoadLocation(tz); err == nil && tz != "Local" {
+			return tz
+		}
+	}
+	if target, err := os.Readlink("/etc/localtime"); err == nil {
+		if _, after, ok := strings.Cut(target, "zoneinfo/"); ok && after != "" {
+			return after
+		}
+	}
+	return ""
 }
 
 // SetAppOrigin changes the origin allowed to call the API across origins, when the configured app changes.

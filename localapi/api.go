@@ -173,7 +173,7 @@ func (s *Server) getTime(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"iso":      now.UTC().Format("2006-01-02T15:04:05.000Z"),
 		"unix_ms":  now.UnixMilli(),
-		"timezone": now.Location().String(),
+		"timezone": s.zoneName(now),
 	})
 }
 
@@ -253,7 +253,7 @@ func (s *Server) cacheFile(w http.ResponseWriter, r *http.Request, id string) {
 }
 
 // servePublicCache serves /cache/{id} without a token, so a <video src> can use it. The id is unguessable
-// (a hash of the media URL) and only files in the cache can be reached; there is no listing.
+// X
 func (s *Server) servePublicCache(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, "GET, HEAD")

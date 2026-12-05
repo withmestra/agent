@@ -50,7 +50,7 @@ Vary: Origin
 
 and answers the preflight `OPTIONS` (no token needed) with `204`, `Access-Control-Allow-Methods: GET, POST, PUT,
 DELETE, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, `Access-Control-Max-Age: 600`, and
-`Access-Control-Allow-Private-Network: true` when the browser asks for it. Bundle apps are same-origin and get no
+`Access-Control-Allow-Private-Network: true` when the browser asks for it. Responses also carry `Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges`. An `OPTIONS` request from the page's own origin, or with no `Origin`, needs no preflight and is answered `405 method_not_allowed`. Bundle apps are same-origin and get no
 CORS headers. A page served over `https` may call the `http://127.0.0.1` API: browsers treat loopback as
 potentially trustworthy.
 
@@ -80,6 +80,8 @@ Every error from `/api/v1/` (and every refusal from `/app/` and `/cache/`) is JS
 | 504 | `device_error` | The display panel did not answer. |
 | 507 | `store_full` | The store would hold more than 5 MiB. |
 
+A `416` answer to a bad `Range` request on `/app/` or `/cache/` has a plain-text body, not this JSON.
+
 Every `POST`, `PUT` body is limited to 64 KiB. API responses carry `Cache-Control: no-store`.
 
 ## Endpoints
@@ -100,7 +102,9 @@ Fields that are not known are left out. `bundle_version` is present when a bundl
 {"iso": "2031-02-03T04:05:06.789Z", "unix_ms": 1927000000000, "timezone": "Australia/Sydney"}
 ```
 
-The device's clock, in UTC, and the name of its time zone.
+The device's clock in UTC, and the IANA name of its time zone. `timezone` is the zone set in the screen's
+settings when that is a valid zone; otherwise the zone the device itself is using (from `TZ` or `/etc/localtime`);
+otherwise `""`. It is never `"Local"`.
 
 ### `GET /cache`
 
@@ -128,7 +132,8 @@ The file, with the token. Same as the token-free address below.
 ### `GET /cache/{id}` (no token)
 
 For `<video src>`, `<img src>` and `<audio src>`. The `id` is a hash of the media URL (24 lowercase hex
-characters); only cached files can be reached and there is no listing. Supports `Range` (seeking), `HEAD`
+characters). It is not a secret: a page that knows a media URL can compute the id and read the cached copy, so do
+not cache anything that must stay private. Only cached files can be reached and there is no listing. Supports `Range` (seeking), `HEAD`
 and `If-None-Match` (the ETag is the file's SHA-256). `Content-Type` comes from the URL's file extension, or is
 detected from the bytes when it has none. Responses carry `Content-Security-Policy: sandbox`, so a cached HTML
 or SVG file cannot act with the page's origin.
@@ -147,7 +152,8 @@ No body. Answers `200` with `Content-Type: image/png`.
 
 ### `GET /panel`
 
-The display panel's last read state. Fields the panel cannot report are `null`:
+The display panel's last read state. `power` and `input` are strings, `""` when the panel did not report them;
+`brightness`, `volume` and `muted` are `null` when the panel cannot report them:
 
 ```json
 {"power": "on", "input": "hdmi1", "brightness": 60, "volume": null, "muted": null}
