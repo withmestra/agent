@@ -56,6 +56,7 @@ const PendingFile = "pairing-pending.json"
 
 type pending struct {
 	ServerURL string `json:"server_url"`
+	DeviceKey string `json:"device_key"` // the public key the pairing was started with
 	PairID    string `json:"pair_id"`
 	Code      string `json:"code"`
 	PollAfter int    `json:"poll_after_s"`
@@ -65,11 +66,16 @@ func (p pending) started() protocol.PairStarted {
 	return protocol.PairStarted{PairID: p.PairID, Code: p.Code, PollAfterS: p.PollAfter}
 }
 
-// loadPending returns the saved pairing in progress for serverURL, if there is a usable one.
-func loadPending(d *state.Dir, serverURL string) (protocol.PairStarted, bool) {
+// loadPending returns the saved pairing in progress for serverURL and the device key, if there is a usable
+// one. One that belongs to another server or another key is removed: its polls could never be signed.
+func loadPending(d *state.Dir, serverURL, deviceKey string) (protocol.PairStarted, bool) {
 	var p pending
 	ok, err := d.ReadJSON(PendingFile, &p)
-	if err != nil || !ok || p.ServerURL != serverURL || p.started().Validate() != nil {
+	if err != nil || !ok {
+		return protocol.PairStarted{}, false
+	}
+	if p.ServerURL != serverURL || p.DeviceKey != deviceKey || p.started().Validate() != nil {
+		_ = ForgetPending(d)
 		return protocol.PairStarted{}, false
 	}
 	return p.started(), true
@@ -77,7 +83,7 @@ func loadPending(d *state.Dir, serverURL string) (protocol.PairStarted, bool) {
 
 // ForgetPending removes the pairing in progress, if any.
 func ForgetPending(d *state.Dir) error {
-	if err := os.Remove(d.Path(PendingFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := d.Remove(PendingFile); err != nil {
 		return fmt.Errorf("agent: %w", err)
 	}
 	return nil
@@ -100,7 +106,7 @@ func Pair(ctx context.Context, c *client.Client, show func(code string), d *stat
 	}
 	backoff := firstBackoff
 	for {
-		started, resumed := loadPending(d, c.BaseURL())
+		started, resumed := loadPending(d, c.BaseURL(), req.PublicKey)
 		if !resumed {
 			var err error
 			started, err = c.Pair(ctx, req)
@@ -118,7 +124,7 @@ func Pair(ctx context.Context, c *client.Client, show func(code string), d *stat
 				}
 				continue
 			}
-			p := pending{c.BaseURL(), started.PairID, started.Code, started.PollAfterS}
+			p := pending{c.BaseURL(), req.PublicKey, started.PairID, started.Code, started.PollAfterS}
 			if err := d.WriteJSON(PendingFile, p); err != nil {
 				return err
 			}
@@ -137,9 +143,9 @@ func Pair(ctx context.Context, c *client.Client, show func(code string), d *stat
 			continue
 		}
 		if err := claimed.Validate(); err != nil {
-			return fmt.Errorf("pairing: the server's reply is not valid: %w", err)
+			return fmt.Errorf("pairing: the server's reply is not valid (run 'mestra-agent reset' before trying again): %w", err)
 		}
-		if err := os.Remove(d.Path(ConfigFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := d.Remove(ConfigFile); err != nil {
 			return fmt.Errorf("pairing: %w", err)
 		}
 		pr := Pairing{ServerURL: c.BaseURL(), DeviceID: claimed.DeviceID, ServerKeys: claimed.ServerKeys}

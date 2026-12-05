@@ -32,9 +32,7 @@ func runReset(args []string, stdout, stderr io.Writer) int {
 	}
 	d, err := state.Open(*dir)
 	if err == nil {
-		if err = agent.Reset(d); err == nil {
-			err = agent.ForgetPending(d)
-		}
+		err = agent.Reset(d)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "mestra-agent: %v\n", err)

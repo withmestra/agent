@@ -75,11 +75,11 @@ func LoadConfig(d *state.Dir) (cfg protocol.Config, ok bool, err error) {
 	return cfg, true, nil
 }
 
-// Reset forgets the pairing, the stored config and the device key, so the device starts over with a new
+// Reset forgets the pairing in progress, the pairing, the stored config and the device key, so the device starts over with a new
 // identity. Other files in the state directory are left alone. It is not an error for any of them to be
 // missing.
 func Reset(d *state.Dir) error {
-	for _, name := range []string{PairingFile, ConfigFile, deviceKeyFile} {
+	for _, name := range []string{PendingFile, PairingFile, ConfigFile, deviceKeyFile} {
 		if err := d.Remove(name); err != nil {
 			return fmt.Errorf("agent: reset: %w", err)
 		}

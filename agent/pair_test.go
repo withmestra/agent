@@ -425,7 +425,7 @@ func TestPairDropsAnExpiredPendingPairing(t *testing.T) {
 func TestPairPendingForAnotherServerIsIgnored(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
-	if err := r.dir.WriteJSON(PendingFile, pending{"https://other.example.com", "p1", "999999", 5}); err != nil {
+	if err := r.dir.WriteJSON(PendingFile, pending{"https://other.example.com", protocol.EncodePublicKey(r.c.PublicKey()), "p1", "999999", 5}); err != nil {
 		t.Fatal(err)
 	}
 	sleep := r.sleeper(func(int) error { _, err := r.srv.Claim(r.lastCode()); return err })
@@ -448,5 +448,58 @@ func TestPairWrongServerAddressIsPermanent(t *testing.T) {
 		func(context.Context, time.Duration) error { sleeps++; return nil })
 	if !errors.Is(err, client.ErrNotFound) || sleeps != 0 {
 		t.Fatalf("err = %v, sleeps = %d; want an immediate not-found error", err, sleeps)
+	}
+}
+
+func TestPairIgnoresAPendingPairingFromAnotherKey(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	// A reset that stopped after the key was erased but before the pending file was: the next pair makes a
+	// new key and must not resume the old pair id.
+	_, oldKey, _ := ed25519.GenerateKey(rand.Reader)
+	old := pending{r.ts.URL, protocol.EncodePublicKey(oldKey.Public().(ed25519.PublicKey)), "oldpair", "999999", 5}
+	if err := r.dir.WriteJSON(PendingFile, old); err != nil {
+		t.Fatal(err)
+	}
+	sleep := r.sleeper(func(int) error { _, err := r.srv.Claim(r.lastCode()); return err })
+	if err := Pair(context.Background(), r.c, r.show, r.dir, sleep); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.codes) != 1 || r.codes[0] == "999999" {
+		t.Fatalf("codes = %v, want one fresh code", r.codes)
+	}
+	if _, ok, _ := LoadPairing(r.dir); !ok {
+		t.Fatal("not paired")
+	}
+}
+
+func TestResetRemovesThePendingPairingBeforeTheKey(t *testing.T) {
+	t.Parallel()
+	d, _ := state.Open(t.TempDir())
+	for _, f := range []string{PendingFile, PairingFile, ConfigFile, "device.key"} {
+		if err := d.WriteFile(f, []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Reset(d); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{PendingFile, PairingFile, ConfigFile, "device.key"} {
+		if _, err := os.Stat(d.Path(f)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s survived reset", f)
+		}
+	}
+	// Order: if removing the key fails, the pending file is already gone. Make the key a non-empty
+	// directory so its removal fails.
+	d2, _ := state.Open(t.TempDir())
+	_ = d2.WriteFile(PendingFile, []byte("{}"))
+	if err := os.MkdirAll(d2.Path("device.key", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reset(d2); err == nil {
+		t.Fatal("expected the key removal to fail")
+	}
+	if _, err := os.Stat(d2.Path(PendingFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the pending pairing outlived a failed reset of the key")
 	}
 }
