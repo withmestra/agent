@@ -1,0 +1,70 @@
+{
+  "keys": {
+    "device": {
+      "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "public": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+      "key_id": "56475aa75463474c0285df5dbf2bcab7"
+    },
+    "release": {
+      "seed": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "public": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0",
+      "key_id": "03396219237f75a64f12aeb7f39723ab"
+    },
+    "server": {
+      "seed": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "public": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc",
+      "key_id": "24f6ed6acbfe1009c030d7ca567c33ca"
+    }
+  },
+  "requests": [
+    {
+      "name": "heartbeat",
+      "id": "dev_01",
+      "ts": 1780000000,
+      "method": "POST",
+      "path_query": "/agent/v1/heartbeat",
+      "body": "{\"status\":{\"agent_version\":\"0.1.0\"}}",
+      "header": "v1 id=dev_01 ts=1780000000 sig=aEasVCbd_i4oMsDt_gtWlUhvM8UwYZQ_AcAYDN1jesKyFQKCZ_B7kwTceKVng1VY6uOctAXSY64r5vV_rjgXBg"
+    },
+    {
+      "name": "config-query-no-body",
+      "id": "dev_01",
+      "ts": 1780000123,
+      "method": "GET",
+      "path_query": "/agent/v1/config?x=1",
+      "body": "",
+      "header": "v1 id=dev_01 ts=1780000123 sig=n59ZaSv3_e7dmSZeLsKlLooBmHlj-cIIgQsPFBRcdaPhFox62CePwZ24kM_Eb3Lb0T21flUDie4s9ECxycKhCA"
+    },
+    {
+      "name": "pair-poll",
+      "id": "pair_9f2",
+      "ts": 1780000500,
+      "method": "GET",
+      "path_query": "/agent/v1/pair/pair_9f2",
+      "body": "",
+      "header": "v1 id=pair_9f2 ts=1780000500 sig=zWjsu6GjET3RQmEqUzFDfOG_XbzfdUYEmYeA0iEf1LXt56TMkLDQLkINJqrgNKFujnsVG7tHFQjx-bdEOtSoBQ"
+    }
+  ],
+  "envelopes": [
+    {
+      "name": "config",
+      "signer": "server",
+      "payload_json": "{\"device_id\":\"dev_01\",\"seq\":7,\"app\":{\"kind\":\"url\",\"url\":\"https://example.com/app\"},\"settings\":{\"heartbeat_s\":30,\"volume\":40}}",
+      "envelope": {
+        "payload": "eyJkZXZpY2VfaWQiOiJkZXZfMDEiLCJzZXEiOjcsImFwcCI6eyJraW5kIjoidXJsIiwidXJsIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9hcHAifSwic2V0dGluZ3MiOnsiaGVhcnRiZWF0X3MiOjMwLCJ2b2x1bWUiOjQwfX0",
+        "key_id": "24f6ed6acbfe1009c030d7ca567c33ca",
+        "sig": "8zoOQGTILrdqN6tFKiL8kKIYasbvnC1UyXegVAcyl7wY2Pg16WFcPwS2exXOwG7fOyS_hjnpUAEfv1E2fKvCBw"
+      }
+    },
+    {
+      "name": "release",
+      "signer": "release",
+      "payload_json": "{\"version\":\"0.1.1\",\"platform\":\"linux-amd64\",\"url\":\"https://example.com/agent\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"size\":1234}",
+      "envelope": {
+        "payload": "eyJ2ZXJzaW9uIjoiMC4xLjEiLCJwbGF0Zm9ybSI6ImxpbnV4LWFtZDY0IiwidXJsIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9hZ2VudCIsInNoYTI1NiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJzaXplIjoxMjM0fQ",
+        "key_id": "03396219237f75a64f12aeb7f39723ab",
+        "sig": "3QKccQ-0MtrqTU51OGHfwy6aeq6o2qGieQjCaDrRZVfbMC5uxYmbJAgfMmP_LbN01HrXZxtLEark1OaSx5boDg"
+      }
+    }
+  ]
+}
