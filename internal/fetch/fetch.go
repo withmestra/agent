@@ -63,14 +63,29 @@ func readValidator(dst string) validator {
 	return v
 }
 
+// writeValidator replaces the validator file atomically, so a crash leaves
+// the old content or the new, never half of it.
 func writeValidator(dst string, v validator) error {
 	if v == (validator{}) {
 		os.Remove(dst + MetaSuffix)
 		return nil
 	}
 	b, _ := json.Marshal(v)
-	return os.WriteFile(dst+MetaSuffix, b, 0o600)
+	tmp := dst + MetaSuffix + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst+MetaSuffix); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
+
+// afterTruncate is a test seam run on a 200 after the old partial file and
+// validator are gone and before the new ones are written. A non-nil error
+// aborts the attempt, as a crash would.
+var afterTruncate func() error
 
 // discard removes a partial file and its validator.
 func discard(part string) {
@@ -174,10 +189,16 @@ func fetchOnce(ctx context.Context, client *http.Client, url, dst string, hashKn
 	switch resp.StatusCode {
 	case http.StatusOK:
 		// A whole new body: the partial file, if any, is not part of it.
+		// The old bytes and their validator go first; the new validator is
+		// only written once the file holds nothing but new bytes, so a crash
+		// in between can never pair old bytes with the new validator.
 		have = 0
 		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-		if err := writeValidator(dst, validatorOf(resp.Header)); err != nil {
-			return false, fmt.Errorf("fetch: %w", err)
+		discard(part)
+		if afterTruncate != nil {
+			if err := afterTruncate(); err != nil {
+				return false, fmt.Errorf("fetch: %w", err)
+			}
 		}
 	case http.StatusPartialContent:
 		if start, ok := rangeStart(resp.Header.Get("Content-Range")); !ok || start != have {
@@ -202,6 +223,13 @@ func fetchOnce(ctx context.Context, client *http.Client, url, dst string, hashKn
 	f, err := os.OpenFile(part, flags, 0o600)
 	if err != nil {
 		return false, fmt.Errorf("fetch: %w", err)
+	}
+	if resp.StatusCode == http.StatusOK {
+		if err := writeValidator(dst, validatorOf(resp.Header)); err != nil {
+			f.Close()
+			discard(part)
+			return false, fmt.Errorf("fetch: %w", err)
+		}
 	}
 	var body io.Reader = resp.Body
 	if maxSize > 0 {

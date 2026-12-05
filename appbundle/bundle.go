@@ -168,14 +168,15 @@ func (s *Store) Install(ctx context.Context, app protocol.App) (string, error) {
 	s.mu.Lock()
 	s.installing = app.SHA256
 	s.mu.Unlock()
+	// finish is safe to call twice; the deferred call covers every early return and a panic.
 	finish := func() {
 		s.mu.Lock()
 		s.installing = ""
 		s.mu.Unlock()
 	}
+	defer finish()
 	if !s.complete(target) {
 		if err := s.fetchAndPlace(ctx, app, final); err != nil {
-			finish()
 			return "", err
 		}
 	}
@@ -184,7 +185,6 @@ func (s *Store) Install(ctx context.Context, app protocol.App) (string, error) {
 	m := s.load()
 	m.Current = target
 	if err := s.state.WriteJSON(metaFile, m); err != nil {
-		s.installing = ""
 		s.mu.Unlock()
 		return "", fmt.Errorf("appbundle: %w", err)
 	}

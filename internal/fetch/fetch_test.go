@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -272,5 +273,36 @@ func TestNoValidatorWithHashStillResumes(t *testing.T) {
 	}
 	if h.seen[1].Get("Range") == "" || h.seen[1].Get("If-Range") != "" {
 		t.Fatalf("want Range without If-Range: %v", h.seen[1])
+	}
+}
+
+// Not parallel: sets the package-level afterTruncate seam.
+func TestCrashBetweenTruncateAndValidatorNeverSplices(t *testing.T) {
+	oldB := payload()
+	newB := bytes.Repeat([]byte("ZYXWVUTSRQPONMLK"), 4096)
+	h := &versioned{bodies: [][]byte{oldB, newB, newB}}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	dst := filepath.Join(t.TempDir(), "out.bin")
+	if err := ToFile(t.Context(), srv.Client(), srv.URL, dst, "", 0); err == nil {
+		t.Fatal("cut download reported success")
+	}
+	// Resume meets new content (200); fail right after the old bytes are removed.
+	crash := errors.New("power cut")
+	afterTruncate = func() error { return crash }
+	err := ToFile(t.Context(), srv.Client(), srv.URL, dst, "", 0)
+	afterTruncate = nil
+	if !errors.Is(err, crash) {
+		t.Fatalf("want crash, got %v", err)
+	}
+	if st, err := os.Stat(dst + PartSuffix); err == nil && st.Size() > 0 {
+		t.Fatal("old bytes still beside the new validator")
+	}
+	if err := ToFile(t.Context(), srv.Client(), srv.URL, dst, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(dst)
+	if !bytes.Equal(got, newB) {
+		t.Fatal("final file is not the new content")
 	}
 }

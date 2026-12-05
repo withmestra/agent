@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"withmestra.com/agent/internal/diskfree"
 	"withmestra.com/agent/state"
 )
 
@@ -242,15 +242,19 @@ func TestDefaultCapCountsCachedFiles(t *testing.T) {
 	t.Parallel()
 	srv := media(t)
 	c, d := open(t, srv, 100000)
-	c.Add(t.Context(), srv.URL+"/a")
-	c2, err := New(d, srv.Client(), 0)
+	c.Add(t.Context(), srv.URL+"/a") // 1000 bytes cached
+	c2, err := newCache(d, srv.Client(), 0, func(string) (int64, error) { return 9000, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	free, _ := diskfree.Avail(c2.dir)
-	// Free space moves a little between the two reads; the cached 1000 bytes must be in the sum.
-	if c2.max <= 0 || c2.max < (free+1000)/2-1<<20 || c2.max > (free+1000)/2+1<<20 {
-		t.Fatalf("cap %d, free %d", c2.max, free)
+	if c2.max != 5000 { // (9000 free + 1000 cached) / 2
+		t.Fatalf("cap = %d, want 5000", c2.max)
+	}
+	if _, err := newCache(d, srv.Client(), 0, func(string) (int64, error) { return 0, errors.New("no statfs") }); err == nil {
+		t.Fatal("unknown free space accepted without an explicit cap")
+	}
+	if c3, err := newCache(d, srv.Client(), 777, func(string) (int64, error) { return 0, errors.New("unused") }); err != nil || c3.max != 777 {
+		t.Fatalf("explicit cap: %v", err)
 	}
 }
 

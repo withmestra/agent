@@ -73,6 +73,11 @@ func ID(url string) string {
 // plus the files it already holds. Files that are not in the index and
 // abandoned partial downloads are deleted.
 func New(d *state.Dir, client *http.Client, maxBytes int64) (*Cache, error) {
+	return newCache(d, client, maxBytes, diskfree.Avail)
+}
+
+// newCache is New with the free-space lookup supplied, for tests.
+func newCache(d *state.Dir, client *http.Client, maxBytes int64, avail func(dir string) (int64, error)) (*Cache, error) {
 	dir := d.Path("cache")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("cache: %w", err)
@@ -101,7 +106,7 @@ func New(d *state.Dir, client *http.Client, maxBytes int64) (*Cache, error) {
 		}
 	}
 	if maxBytes <= 0 {
-		free, err := diskfree.Avail(dir)
+		free, err := avail(dir)
 		if err != nil {
 			return nil, fmt.Errorf("cache: %w (set the cache size explicitly)", err)
 		}
