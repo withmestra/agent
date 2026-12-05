@@ -104,7 +104,7 @@ type device struct {
 	pinned   []ed25519.PublicKey // the server keys the device is known to hold
 	config   protocol.Config
 	carried  map[string][]ed25519.PublicKey // etag -> server keys of each config issued with server_keys
-	removal  *protocol.Envelope             // set by Remove: GET /config answers 410 with it
+	removed  bool                           // set by Remove: GET /config answers 410 with a removal
 	etag     string
 	seq      int64
 	queue    []*command // in order queued
@@ -362,8 +362,8 @@ func (s *Server) Status(deviceID string) *protocol.Status {
 }
 
 // Remove removes a device the way a real server does: it stays known, so its signed requests still verify, and
-// GET /config answers 410 with a removal envelope signed by a server key the device pins. It then keeps
-// answering that way.
+// GET /config answers 410 with a removal envelope signed, when it is served, by a server key the device holds
+// (see handleConfig). It then keeps answering that way.
 func (s *Server) Remove(deviceID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -371,11 +371,7 @@ func (s *Server) Remove(deviceID string) error {
 	if d == nil {
 		return ErrUnknownDevice
 	}
-	env, err := protocol.SealRemoval(s.signerFor(d.pinned), protocol.Removal{Removed: d.id})
-	if err != nil {
-		return err
-	}
-	d.removal = &env
+	d.removed = true
 	return nil
 }
 
@@ -595,11 +591,19 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.mu.Unlock()
-	if d.removal != nil {
-		writeJSON(w, http.StatusGone, d.removal)
+	confirmCarried(d, r.Header.Get("If-None-Match"))
+	if d.removed {
+		// As for a config: sign with a key the device holds. A device whose If-None-Match names a config that
+		// carried new keys has stored it, so it pins those keys and would refuse a removal signed with an old
+		// one; any other device pins the set the server last saw confirmed.
+		env, err := protocol.SealRemoval(s.signerFor(d.pinned), protocol.Removal{Removed: d.id})
+		if err != nil {
+			writeError(w, 500, "internal", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusGone, env)
 		return
 	}
-	confirmCarried(d, r.Header.Get("If-None-Match"))
 	if matchesETag(r.Header.Get("If-None-Match"), d.etag) {
 		w.Header().Set("ETag", d.etag)
 		w.WriteHeader(http.StatusNotModified)

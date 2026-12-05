@@ -998,3 +998,57 @@ func TestDeviceIDsAreFreshAndAClaimedDeviceHasAConfig(t *testing.T) {
 		}
 	}
 }
+
+// A removal is signed with a key the device holds. A device that stored a config carrying new keys, and has not
+// yet shown it (no request with that ETag has reached the server), pins the new keys and would refuse a removal
+// signed with an old one; its If-None-Match names the config it stored, so the server signs with those keys.
+func TestRemovalIsSignedWithAKeyTheDeviceHolds(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	c := e.newClient(t)
+	devID := c.pair()
+	k0 := e.srv.ServerPublicKeys()
+	k1, k2 := genKey(t), genKey(t)
+	removalWith := func(inm string, keys ...ed25519.PublicKey) error {
+		t.Helper()
+		rec := c.fetch(inm)
+		wantStatus(t, rec, 410)
+		id, err := protocol.OpenRemoval(decode[protocol.Envelope](t, rec), keys)
+		if err == nil && id != devID {
+			t.Fatalf("removal names %q", id)
+		}
+		return err
+	}
+
+	if err := e.srv.RotateKeys([]ed25519.PrivateKey{k1}); err != nil {
+		t.Fatal(err)
+	}
+	rec := c.fetch("")
+	wantStatus(t, rec, 200)
+	etag1 := rec.Header().Get("ETag") // the device stores C1 and now pins k1; the server has not seen that
+	if err := e.srv.RotateKeys([]ed25519.PrivateKey{k2}); err != nil {
+		t.Fatal(err)
+	}
+	rec = c.fetch("") // a second rotation before the first is confirmed; the device did not store this reply
+	wantStatus(t, rec, 200)
+	etag2 := rec.Header().Get("ETag")
+	if err := e.srv.Remove(devID); err != nil {
+		t.Fatal(err)
+	}
+
+	// A device that stored nothing newer holds the original keys.
+	if err := removalWith("", k0...); err != nil {
+		t.Fatalf("removal for a device holding the original keys: %v", err)
+	}
+	if removalWith("", pubOf(k1)) == nil {
+		t.Fatal("a device holding the original keys got a removal signed with a rotated key")
+	}
+	// The device stored C1: its first rotated set, k1, is a key the server must still be able to sign with.
+	if err := removalWith(etag1, pubOf(k1)); err != nil {
+		t.Fatalf("removal for a device that stored the first rotation config: %v", err)
+	}
+	// And one that stored C2 holds k2.
+	if err := removalWith(etag2, pubOf(k2)); err != nil {
+		t.Fatalf("removal for a device that stored the second rotation config: %v", err)
+	}
+}

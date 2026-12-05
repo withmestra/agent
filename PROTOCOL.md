@@ -218,6 +218,11 @@ Signed with `id=<device_id>`. The device sends `If-None-Match` with the `ETag` o
   - The same rule holds for heartbeat replies: until the device is known to hold the new keys, a server signs
     them with a key from the set it is known to hold. A device that has just taken new keys may refuse a reply
     signed with an old one; it then fetches the config, which tells the server it holds the rotation.
+  - **Removal during a rotation.** A server SHOULD sign a removal with a key the device holds, chosen as for a
+    config: if the device's `If-None-Match` names a config that carried new keys, it has stored that config and
+    holds those keys, so the removal is signed with one of them; otherwise with a key from the set the device
+    is known to hold. A server MUST NOT drop a key that an unconfirmed rotation config (one that carried it)
+    names until the device has shown it holds a later set.
   - A config that fails validation below is refused as a whole.
 
 **`app`** is one of
