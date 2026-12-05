@@ -5,12 +5,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -38,7 +40,11 @@ import (
 // takeHeadless removes the --headless flag from the arguments of run, reporting whether it was there. It accepts
 // --headless, -headless and --headless=true|false.
 func takeHeadless(args []string) (rest []string, headless bool, err error) {
-	for _, a := range args {
+	for i, a := range args {
+		if a == "--" { // what follows is not a flag
+			rest = append(rest, args[i:]...)
+			break
+		}
 		name, val, hasVal := strings.Cut(strings.TrimLeft(a, "-"), "=")
 		if name != "headless" || !strings.HasPrefix(a, "-") {
 			rest = append(rest, a)
@@ -63,6 +69,10 @@ func runCommand(ctx context.Context, args []string, stdout, stderr io.Writer, go
 		return 2
 	}
 	if headless {
+		if !stateGiven(rest) {
+			fmt.Fprintf(stderr, "mestra-agent: --headless needs --state DIR, a directory other than %s, so a test never uses a real device's identity\n", defaultStateDir)
+			return 2
+		}
 		out := &syncWriter{w: stdout}
 		return runRun(ctx, rest, out, stderr, headlessEnv(out))
 	}
@@ -71,6 +81,21 @@ func runCommand(ctx context.Context, args []string, stdout, stderr io.Writer, go
 		return 2
 	}
 	return runRun(ctx, rest, stdout, stderr, linuxEnv())
+}
+
+// stateGiven reports whether the arguments of run name a state directory other than the default. Arguments that
+// do not parse are left for run to report.
+func stateGiven(args []string) bool {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.String("server", "", "")
+	dir := fs.String("state", defaultStateDir, "")
+	if fs.Parse(args) != nil {
+		return true
+	}
+	given := false
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == "state" })
+	return given && filepath.Clean(*dir) != filepath.Clean(defaultStateDir)
 }
 
 // syncWriter makes writes from several goroutines (the pairing loop and the kiosk) whole lines.

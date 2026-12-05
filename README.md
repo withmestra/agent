@@ -135,7 +135,12 @@ The machine is simulated: a volume or display power command is recorded and repo
 done and nothing restarts, and `screenshot` uploads a 64 by 36 PNG made in code. There is no self-update (no
 release keys are compiled in). The state directory and the log file are real, so use a fresh `--state` for a
 fresh device; delete the directory to pair again as a new one. Only `--headless` skips the
-Linux requirement of `run`.
+Linux requirement of `run`, and it refuses to start without a `--state` of its own (not the default
+directory), so a test never takes over a real device's identity.
+
+Headless does not exercise the browser: there is no browser to die, so the watchdog's restart and
+status-page paths, and the kiosk's offline handling, are not tested this way. A URL app's host must be ASCII
+(punycode for an international name) for the browser policy the real kiosk writes to name it.
 
 ## Platforms
 

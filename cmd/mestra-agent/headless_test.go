@@ -197,3 +197,34 @@ func TestHeadlessScreenshotIsAValidPNG(t *testing.T) {
 		t.Fatalf("size %v", b)
 	}
 }
+
+// A headless run must not use a real device's state: it needs a --state of its own.
+func TestHeadlessNeedsItsOwnStateDirectory(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, args := range map[string][]string{
+		"none":    {"--headless"},
+		"default": {"--headless", "--state", defaultStateDir},
+		"unclean": {"--headless", "--state", defaultStateDir + "/"},
+	} {
+		var out, errb bytes.Buffer
+		if code := runCommand(ctx, args, &out, &errb, "linux"); code != 2 || !strings.Contains(errb.String(), "--state") {
+			t.Errorf("%s: exit %d, stderr %q; want 2 naming --state", name, code, errb.String())
+		}
+	}
+}
+
+// Nothing after -- is a flag.
+func TestHeadlessIsNotTakenAfterDoubleDash(t *testing.T) {
+	t.Parallel()
+	rest, headless, err := takeHeadless([]string{"--state", "x", "--", "--headless"})
+	if err != nil || headless || strings.Join(rest, " ") != "--state x -- --headless" {
+		t.Fatalf("rest %q headless %v err %v", rest, headless, err)
+	}
+	var out, errb bytes.Buffer
+	if code := runCommand(context.Background(), []string{"--", "--headless"}, &out, &errb, "darwin"); code != 2 ||
+		!strings.Contains(errb.String(), "only available on Linux") {
+		t.Fatalf("exit %d, stderr %q; want the Linux gate", code, errb.String())
+	}
+}
