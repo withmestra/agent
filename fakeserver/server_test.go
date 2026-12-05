@@ -1052,3 +1052,51 @@ func TestRemovalIsSignedWithAKeyTheDeviceHolds(t *testing.T) {
 		t.Fatalf("removal for a device that stored the second rotation config: %v", err)
 	}
 }
+
+// A confirmation only moves the keys the server believes the device holds forward: a stale ETag, or an older
+// one listed beside a newer one, changes nothing.
+func TestConfirmationNeverMovesTheHeldKeysBackwards(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	c := e.newClient(t)
+	devID := c.pair()
+	k1, k2 := genKey(t), genKey(t)
+	if err := e.srv.RotateKeys([]ed25519.PrivateKey{k1}); err != nil {
+		t.Fatal(err)
+	}
+	rec := c.fetch("")
+	wantStatus(t, rec, 200)
+	etag1 := rec.Header().Get("ETag")
+	if err := e.srv.RotateKeys([]ed25519.PrivateKey{k2}); err != nil {
+		t.Fatal(err)
+	}
+	rec = c.fetch("")
+	wantStatus(t, rec, 200)
+	etag2 := rec.Header().Get("ETag")
+	if err := e.srv.Remove(devID); err != nil {
+		t.Fatal(err)
+	}
+	signedBy := func(inm string) ed25519.PublicKey {
+		t.Helper()
+		rec := c.fetch(inm)
+		wantStatus(t, rec, 410)
+		env := decode[protocol.Envelope](t, rec)
+		for _, k := range []ed25519.PublicKey{pubOf(k1), pubOf(k2)} {
+			if _, err := protocol.OpenRemoval(env, []ed25519.PublicKey{k}); err == nil {
+				return k
+			}
+		}
+		return nil
+	}
+	// Both ETags in one header: the newer config wins, whatever the order.
+	if got := signedBy(etag1 + ", " + etag2); !got.Equal(pubOf(k2)) {
+		t.Fatal("the older carried config won over the newer in one If-None-Match")
+	}
+	// The device confirmed the second config; a stale request naming only the first does not undo that.
+	if got := signedBy(etag1); !got.Equal(pubOf(k2)) {
+		t.Fatal("a stale ETag moved the held keys backwards")
+	}
+	if got := signedBy(etag2 + ", " + etag1); !got.Equal(pubOf(k2)) {
+		t.Fatal("the held keys moved backwards")
+	}
+}

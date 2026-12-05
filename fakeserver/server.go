@@ -96,6 +96,12 @@ type pairing struct {
 	claimedAt time.Time
 }
 
+// carriedConfig is a config that was served with server_keys.
+type carriedConfig struct {
+	keys []ed25519.PublicKey
+	seq  int64
+}
+
 type device struct {
 	id       string
 	pub      ed25519.PublicKey
@@ -103,8 +109,9 @@ type device struct {
 	hostname string
 	pinned   []ed25519.PublicKey // the server keys the device is known to hold
 	config   protocol.Config
-	carried  map[string][]ed25519.PublicKey // etag -> server keys of each config issued with server_keys
-	removed  bool                           // set by Remove: GET /config answers 410 with a removal
+	carried  map[string]carriedConfig // etag -> the server keys, and seq, of each config issued with server_keys
+	pinSeq   int64                    // seq of the carried config that last advanced pinned
+	removed  bool                     // set by Remove: GET /config answers 410 with a removal
 	etag     string
 	seq      int64
 	queue    []*command // in order queued
@@ -279,9 +286,9 @@ func (s *Server) sealLocked(d *device) (protocol.Envelope, error) {
 		cfg.ServerKeys = encodeKeys(current)
 		signer = s.signerFor(d.pinned)
 		if d.carried == nil {
-			d.carried = map[string][]ed25519.PublicKey{}
+			d.carried = map[string]carriedConfig{}
 		}
-		d.carried[d.etag] = current
+		d.carried[d.etag] = carriedConfig{keys: current, seq: cfg.Seq}
 	}
 	return protocol.SealConfig(signer, cfg)
 }
@@ -621,12 +628,18 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 // confirmCarried records that the device holds the server keys a config carried, once a request shows it has
 // stored that config: its If-None-Match names the config's ETag. Serving the config proves nothing, since the
 // reply can be lost or the device can refuse it, so until then the server keeps signing with keys the device
-// already pins and keeps sending server_keys.
+// already pins and keeps sending server_keys. The held set only moves forward, to the carried config with the
+// highest seq among those named.
 func confirmCarried(d *device, ifNoneMatch string) {
+	var best carriedConfig
 	for _, part := range strings.Split(ifNoneMatch, ",") {
-		if keys, ok := d.carried[strings.TrimSpace(part)]; ok {
-			d.pinned = keys
+		if c, ok := d.carried[strings.TrimSpace(part)]; ok && c.seq > best.seq {
+			best = c
 		}
+	}
+	// Never backwards: a stale ETag from before the last confirmed config says nothing new.
+	if best.seq > d.pinSeq {
+		d.pinned, d.pinSeq = best.keys, best.seq
 	}
 }
 

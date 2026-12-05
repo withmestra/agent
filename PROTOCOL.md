@@ -223,6 +223,8 @@ Signed with `id=<device_id>`. The device sends `If-None-Match` with the `ETag` o
     holds those keys, so the removal is signed with one of them; otherwise with a key from the set the device
     is known to hold. A server MUST NOT drop a key that an unconfirmed rotation config (one that carried it)
     names until the device has shown it holds a later set.
+    A request that names an older config than one the device has already shown it holds, or several ETags at
+    once, moves nothing backwards: the config with the highest `seq` among those named decides.
   - A config that fails validation below is refused as a whole.
 
 **`app`** is one of
