@@ -1025,7 +1025,7 @@ func TestRemovalIsSignedWithAKeyTheDeviceHolds(t *testing.T) {
 	}
 	rec := c.fetch("")
 	wantStatus(t, rec, 200)
-	etag1 := rec.Header().Get("ETag") // the device stores C1 and now pins k1; the server has not seen that
+	etag1 := rec.Header().Get("ETag") // the device stores it and now pins k1; the server has not seen that
 	if err := e.srv.RotateKeys([]ed25519.PrivateKey{k2}); err != nil {
 		t.Fatal(err)
 	}
@@ -1043,11 +1043,11 @@ func TestRemovalIsSignedWithAKeyTheDeviceHolds(t *testing.T) {
 	if removalWith("", pubOf(k1)) == nil {
 		t.Fatal("a device holding the original keys got a removal signed with a rotated key")
 	}
-	// The device stored C1: its first rotated set, k1, is a key the server must still be able to sign with.
+	// The device stored the first rotation config: its set, k1, is a key the server must still be able to sign with.
 	if err := removalWith(etag1, pubOf(k1)); err != nil {
 		t.Fatalf("removal for a device that stored the first rotation config: %v", err)
 	}
-	// And one that stored C2 holds k2.
+	// And one that stored the second holds k2.
 	if err := removalWith(etag2, pubOf(k2)); err != nil {
 		t.Fatalf("removal for a device that stored the second rotation config: %v", err)
 	}
