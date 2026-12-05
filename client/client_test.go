@@ -381,3 +381,20 @@ func TestValidateBaseURL(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigRemoved(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	c := e.pairDevice(t, e.clock.Now)
+	if err := e.srv.Remove(c.id); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := c.Config(context.Background(), "")
+	if err != nil || !rep.Removed {
+		t.Fatalf("Config = %+v, %v, want Removed", rep, err)
+	}
+	got, err := protocol.OpenRemoval(rep.Envelope, e.srv.ServerPublicKeys())
+	if err != nil || got != c.id {
+		t.Fatalf("OpenRemoval = %q, %v", got, err)
+	}
+}

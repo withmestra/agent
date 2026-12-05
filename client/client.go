@@ -312,10 +312,12 @@ func (c *Client) PollPair(ctx context.Context, pairID string) (protocol.PairResu
 	return protocol.PairResult{}, false, fail(rep)
 }
 
-// ConfigReply is the answer to GET /config. When NotModified is set the other fields are empty. The envelope
-// is not verified here.
+// ConfigReply is the answer to GET /config. When NotModified is set the other fields are empty. When Removed
+// is set, Envelope is the server's removal envelope (410) rather than a config. The envelope is not verified
+// here: the caller checks it against the keys it pins.
 type ConfigReply struct {
 	NotModified bool
+	Removed     bool
 	Envelope    protocol.Envelope
 	ETag        string
 }
@@ -335,6 +337,9 @@ func (c *Client) Config(ctx context.Context, etag string) (ConfigReply, error) {
 		return ConfigReply{NotModified: true, ETag: etag}, nil
 	case http.StatusOK:
 		out := ConfigReply{ETag: rep.header.Get("ETag")}
+		return out, decode(rep, &out.Envelope)
+	case http.StatusGone:
+		out := ConfigReply{Removed: true}
 		return out, decode(rep, &out.Envelope)
 	}
 	return ConfigReply{}, fail(rep)
