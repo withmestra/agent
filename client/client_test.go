@@ -128,7 +128,7 @@ func TestPairingAndEveryRoute(t *testing.T) {
 		t.Fatalf("Config = %+v, %v", cfg, err)
 	}
 	var got protocol.Config
-	if err := protocol.Open(cfg.Envelope, e.srv.ServerPublicKeys(), &got); err != nil || got.DeviceID != id || got.Seq != 1 {
+	if err := protocol.OpenConfig(cfg.Envelope, e.srv.ServerPublicKeys(), &got); err != nil || got.DeviceID != id || got.Seq != 1 {
 		t.Fatalf("config payload = %+v, %v", got, err)
 	}
 	again, err := c.Config(ctx, cfg.ETag)
@@ -185,7 +185,7 @@ func TestPairingAndEveryRoute(t *testing.T) {
 		t.Fatalf("Release = %v, %v", ok, err)
 	}
 	var gotRel protocol.Release
-	if err := protocol.Open(renv, []ed25519.PublicKey{e.srv.ReleasePublicKey()}, &gotRel); err != nil || gotRel.Version != "0.1.1" {
+	if err := protocol.OpenRelease(renv, []ed25519.PublicKey{e.srv.ReleasePublicKey()}, &gotRel); err != nil || gotRel.Version != "0.1.1" {
 		t.Fatalf("release payload = %+v, %v", gotRel, err)
 	}
 	if e.unauth.Load() != 0 {

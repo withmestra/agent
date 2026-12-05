@@ -28,9 +28,12 @@ var (
 const ClockWindow = 300 * time.Second
 
 const (
-	requestPrefix  = "mestra-agent-v1\n"
-	envelopePrefix = "mestra-agent-envelope-v1\n"
-	headerVersion  = "v1"
+	requestPrefix = "mestra-agent-v1\n"
+	// Envelope signing prefixes, one per purpose, so a signature made for one kind of envelope never verifies as
+	// another: configs (and removals) and releases.
+	configPrefix  = "mestra-agent-config-v1\n"
+	releasePrefix = "mestra-agent-release-v1\n"
+	headerVersion = "v1"
 )
 
 var b64 = base64.RawURLEncoding
@@ -38,8 +41,18 @@ var b64 = base64.RawURLEncoding
 // Encode returns b as base64url without padding, the encoding of every binary value on the wire.
 func Encode(b []byte) string { return b64.EncodeToString(b) }
 
-// Decode reads base64url without padding, refusing padding and non-canonical trailing bits.
-func Decode(s string) ([]byte, error) { return b64.Strict().DecodeString(s) }
+// Decode reads canonical base64url without padding. It refuses padding, line breaks (which Go's decoder skips),
+// and non-canonical trailing bits: the input must be exactly what Encode would produce.
+func Decode(s string) ([]byte, error) {
+	b, err := b64.Strict().DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+	if Encode(b) != s {
+		return nil, errors.New("not canonical base64url")
+	}
+	return b, nil
+}
 
 // ParsePublicKey reads an Ed25519 public key in its wire form.
 func ParsePublicKey(s string) (ed25519.PublicKey, error) {
@@ -91,13 +104,8 @@ func parseHeader(h string) (header, error) {
 		}
 	}
 	out.id = strings.TrimPrefix(parts[1], "id=")
-	if out.id == "" || len(out.id) > 128 {
+	if !ValidID(out.id) {
 		return bad("bad id")
-	}
-	for _, r := range out.id {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
-			return bad("bad id")
-		}
 	}
 	tsText := strings.TrimPrefix(parts[2], "ts=")
 	ts, err := strconv.ParseInt(tsText, 10, 64)
@@ -111,6 +119,23 @@ func parseHeader(h string) (header, error) {
 	}
 	out.sig = sig
 	return out, nil
+}
+
+// MaxIDLen is the longest id (pair id, device id, command id) the protocol allows.
+const MaxIDLen = 64
+
+// ValidID reports whether s is an id in the protocol's one grammar: 1 to 64 bytes of A-Z a-z 0-9 - _
+func ValidID(s string) bool {
+	if s == "" || len(s) > MaxIDLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // HeaderID returns the id a signature header names, without checking the signature, so a server can look up

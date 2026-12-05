@@ -24,7 +24,8 @@
       "method": "POST",
       "path_query": "/agent/v1/heartbeat",
       "body": "{\"status\":{\"agent_version\":\"0.1.0\"}}",
-      "header": "v1 id=dev_01 ts=1780000000 sig=aEasVCbd_i4oMsDt_gtWlUhvM8UwYZQ_AcAYDN1jesKyFQKCZ_B7kwTceKVng1VY6uOctAXSY64r5vV_rjgXBg"
+      "header": "v1 id=dev_01 ts=1780000000 sig=aEasVCbd_i4oMsDt_gtWlUhvM8UwYZQ_AcAYDN1jesKyFQKCZ_B7kwTceKVng1VY6uOctAXSY64r5vV_rjgXBg",
+      "message_hex": "6d65737472612d6167656e742d76310a504f53540a2f6167656e742f76312f6865617274626561740a313738303030303030300a37336635623138626533333761356137656337323932666337613931356434316166643931646464396332393265303866376433356537386136326534626566"
     },
     {
       "name": "config-query-no-body",
@@ -33,7 +34,8 @@
       "method": "GET",
       "path_query": "/agent/v1/config?x=1",
       "body": "",
-      "header": "v1 id=dev_01 ts=1780000123 sig=n59ZaSv3_e7dmSZeLsKlLooBmHlj-cIIgQsPFBRcdaPhFox62CePwZ24kM_Eb3Lb0T21flUDie4s9ECxycKhCA"
+      "header": "v1 id=dev_01 ts=1780000123 sig=n59ZaSv3_e7dmSZeLsKlLooBmHlj-cIIgQsPFBRcdaPhFox62CePwZ24kM_Eb3Lb0T21flUDie4s9ECxycKhCA",
+      "message_hex": "6d65737472612d6167656e742d76310a4745540a2f6167656e742f76312f636f6e6669673f783d310a313738303030303132330a65336230633434323938666331633134396166626634633839393666623932343237616534316534363439623933346361343935393931623738353262383535"
     },
     {
       "name": "pair-poll",
@@ -42,29 +44,46 @@
       "method": "GET",
       "path_query": "/agent/v1/pair/pair_9f2",
       "body": "",
-      "header": "v1 id=pair_9f2 ts=1780000500 sig=zWjsu6GjET3RQmEqUzFDfOG_XbzfdUYEmYeA0iEf1LXt56TMkLDQLkINJqrgNKFujnsVG7tHFQjx-bdEOtSoBQ"
+      "header": "v1 id=pair_9f2 ts=1780000500 sig=zWjsu6GjET3RQmEqUzFDfOG_XbzfdUYEmYeA0iEf1LXt56TMkLDQLkINJqrgNKFujnsVG7tHFQjx-bdEOtSoBQ",
+      "message_hex": "6d65737472612d6167656e742d76310a4745540a2f6167656e742f76312f706169722f706169725f3966320a313738303030303530300a65336230633434323938666331633134396166626634633839393666623932343237616534316534363439623933346361343935393931623738353262383535"
     }
   ],
   "envelopes": [
     {
       "name": "config",
       "signer": "server",
+      "purpose": "config",
       "payload_json": "{\"device_id\":\"dev_01\",\"seq\":7,\"app\":{\"kind\":\"url\",\"url\":\"https://example.com/app\"},\"settings\":{\"heartbeat_s\":30,\"volume\":40}}",
       "envelope": {
         "payload": "eyJkZXZpY2VfaWQiOiJkZXZfMDEiLCJzZXEiOjcsImFwcCI6eyJraW5kIjoidXJsIiwidXJsIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9hcHAifSwic2V0dGluZ3MiOnsiaGVhcnRiZWF0X3MiOjMwLCJ2b2x1bWUiOjQwfX0",
         "key_id": "24f6ed6acbfe1009c030d7ca567c33ca",
-        "sig": "8zoOQGTILrdqN6tFKiL8kKIYasbvnC1UyXegVAcyl7wY2Pg16WFcPwS2exXOwG7fOyS_hjnpUAEfv1E2fKvCBw"
-      }
+        "sig": "R_-hHeoOtahCi5MOQkKql-JFcjAcX_HvKprmW_lGQh6L_1z7IoYbYwqiOaBwVHfSv9zp1v_jl2W912hlIQsVBQ"
+      },
+      "message_hex": "6d65737472612d6167656e742d636f6e6669672d76310a7b226465766963655f6964223a226465765f3031222c22736571223a372c22617070223a7b226b696e64223a2275726c222c2275726c223a2268747470733a2f2f6578616d706c652e636f6d2f617070227d2c2273657474696e6773223a7b226865617274626561745f73223a33302c22766f6c756d65223a34307d7d"
     },
     {
       "name": "release",
       "signer": "release",
+      "purpose": "release",
       "payload_json": "{\"version\":\"0.1.1\",\"platform\":\"linux-amd64\",\"url\":\"https://example.com/agent\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"size\":1234}",
       "envelope": {
         "payload": "eyJ2ZXJzaW9uIjoiMC4xLjEiLCJwbGF0Zm9ybSI6ImxpbnV4LWFtZDY0IiwidXJsIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9hZ2VudCIsInNoYTI1NiI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJzaXplIjoxMjM0fQ",
         "key_id": "03396219237f75a64f12aeb7f39723ab",
-        "sig": "3QKccQ-0MtrqTU51OGHfwy6aeq6o2qGieQjCaDrRZVfbMC5uxYmbJAgfMmP_LbN01HrXZxtLEark1OaSx5boDg"
-      }
+        "sig": "W_wakxMlwT78X5AukKxNrun0s7v-zyLL2ioLumScyf_WlmLJU0p9x0prlLVneNLUhV6s0N783pngLqLEqn_3Dw"
+      },
+      "message_hex": "6d65737472612d6167656e742d72656c656173652d76310a7b2276657273696f6e223a22302e312e31222c22706c6174666f726d223a226c696e75782d616d643634222c2275726c223a2268747470733a2f2f6578616d706c652e636f6d2f6167656e74222c22736861323536223a2230303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030222c2273697a65223a313233347d"
+    },
+    {
+      "name": "removal",
+      "signer": "server",
+      "purpose": "config",
+      "payload_json": "{\"removed\":\"dev_01\"}",
+      "envelope": {
+        "payload": "eyJyZW1vdmVkIjoiZGV2XzAxIn0",
+        "key_id": "24f6ed6acbfe1009c030d7ca567c33ca",
+        "sig": "OhAWIDOHhtP-_tLnxMH_mFJoGQH9GJrUHhwzIzBWZ3y8kMZgw_cTIBZ3tHC0PW0GoKkQwoociaLkT4_c4Xx3DQ"
+      },
+      "message_hex": "6d65737472612d6167656e742d636f6e6669672d76310a7b2272656d6f766564223a226465765f3031227d"
     }
   ]
 }

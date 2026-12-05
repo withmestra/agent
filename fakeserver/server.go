@@ -98,6 +98,7 @@ type device struct {
 	config   protocol.Config
 	env      protocol.Envelope
 	signer   ed25519.PublicKey // key that signed env
+	removal  *protocol.Envelope // set by Remove: GET /config answers 410 with it
 	etag     string
 	seq      int64
 	queue    []*command // in order queued
@@ -254,7 +255,7 @@ func (s *Server) issueLocked(d *device, app protocol.App, settings protocol.Sett
 		cfg.ServerKeys = encodeKeys(pubs(s.serverKeys))
 		signer = s.signerFor(d.pinned)
 	}
-	env, err := protocol.Seal(signer, cfg)
+	env, err := protocol.SealConfig(signer, cfg)
 	if err != nil {
 		return 0, err
 	}
@@ -328,6 +329,24 @@ func (s *Server) Status(deviceID string) *protocol.Status {
 	return nil
 }
 
+// Remove removes a device the way a real server does: it stays known, so its signed requests still verify, and
+// GET /config answers 410 with a removal envelope signed by a server key the device pins. It then keeps
+// answering that way.
+func (s *Server) Remove(deviceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.devices[deviceID]
+	if d == nil {
+		return ErrUnknownDevice
+	}
+	env, err := protocol.SealRemoval(s.signerFor(d.pinned), protocol.Removal{Removed: d.id})
+	if err != nil {
+		return err
+	}
+	d.removal = &env
+	return nil
+}
+
 // PublishRelease signs r with the release key and offers it to devices of r.Platform. It is not validated.
 func (s *Server) PublishRelease(r protocol.Release) error {
 	if r.Platform == "" {
@@ -335,7 +354,7 @@ func (s *Server) PublishRelease(r protocol.Release) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	env, err := protocol.Seal(s.releaseKey, r)
+	env, err := protocol.SealRelease(s.releaseKey, r)
 	if err != nil {
 		return err
 	}
@@ -550,6 +569,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.mu.Unlock()
+	if d.removal != nil {
+		writeJSON(w, http.StatusGone, d.removal)
+		return
+	}
 	if matchesETag(r.Header.Get("If-None-Match"), d.etag) {
 		w.Header().Set("ETag", d.etag)
 		w.WriteHeader(http.StatusNotModified)

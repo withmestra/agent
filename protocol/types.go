@@ -125,7 +125,7 @@ func (s Settings) Heartbeat() int {
 
 // PanelSettings says how to reach the display panel, in the terms of the Mestra Panels module. Exactly one of
 // ProfileID (a built-in profile) or Profile (a profile document, inline) is set. Port is the serial port
-// name: "COM3" on Windows, a device path such as "/dev/ttyUSB0" on Linux. Host is a private "ip:port".
+// name: "COM3" on Windows; on Linux and macOS /dev/tty* (such as "/dev/ttyUSB0") or /dev/serial/by-id/*. Host is a private "ip:port".
 // ExtraPorts approves LAN control ports beyond the documented panel ones.
 type PanelSettings struct {
 	ProfileID  string          `json:"profile_id,omitempty"`
@@ -226,7 +226,7 @@ var (
 	sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	hhmmPattern   = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
 	zonePattern   = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$`)
-	serialPath    = regexp.MustCompile(`^/dev/[A-Za-z0-9._-]{1,64}$`)
+	serialPath    = regexp.MustCompile(`^/dev/(tty[A-Za-z0-9._-]{1,60}|serial/by-id/[A-Za-z0-9._:+-]{1,128})$`)
 	comPattern    = regexp.MustCompile(`^COM([1-9][0-9]{0,2})$`)
 	weekdays      = []string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
 )
@@ -384,7 +384,7 @@ func (p PanelSettings) Validate() error {
 			return fmt.Errorf("host: not allowed on a serial transport")
 		}
 		if !validSerialPort(p.Port) {
-			return fmt.Errorf("port: %q is not COM1..COM256 or a /dev path", p.Port)
+			return fmt.Errorf("port: %q is not COM1..COM256, /dev/tty* or /dev/serial/by-id/*", p.Port)
 		}
 		if !containsInt(prof.Transport.Serial.Bauds, p.Baud) {
 			return fmt.Errorf("baud: %d is not one of the profile's speeds", p.Baud)
@@ -431,11 +431,11 @@ func containsInt(list []int, n int) bool {
 
 // Validate checks a config as an agent receives it, before acting on any of it.
 func (c Config) Validate() error {
-	if c.DeviceID == "" {
-		return fmt.Errorf("device_id: empty")
+	if !ValidID(c.DeviceID) {
+		return fmt.Errorf("device_id: not a valid id")
 	}
-	if c.Seq < 1 {
-		return fmt.Errorf("seq: must be 1 or more")
+	if c.Seq < 1 || c.Seq > MaxSeq {
+		return fmt.Errorf("seq: must be 1 to %d", int64(MaxSeq))
 	}
 	if err := c.App.Validate(); err != nil {
 		return err
@@ -443,12 +443,84 @@ func (c Config) Validate() error {
 	if err := c.Settings.Validate(); err != nil {
 		return err
 	}
-	if len(c.ServerKeys) > MaxServerKeys {
-		return fmt.Errorf("server_keys: more than %d", MaxServerKeys)
+	if c.ServerKeys != nil {
+		return validateServerKeys(c.ServerKeys)
 	}
-	for _, k := range c.ServerKeys {
+	return nil
+}
+
+// validateServerKeys checks a pinned-set replacement: 1 to MaxServerKeys distinct well-formed public keys.
+func validateServerKeys(keys []string) error {
+	if len(keys) == 0 || len(keys) > MaxServerKeys {
+		return fmt.Errorf("server_keys: %d keys, want 1 to %d", len(keys), MaxServerKeys)
+	}
+	seen := map[string]bool{}
+	for _, k := range keys {
 		if _, err := ParsePublicKey(k); err != nil {
 			return fmt.Errorf("server_keys: %w", err)
+		}
+		if seen[k] {
+			return fmt.Errorf("server_keys: a key is repeated")
+		}
+		seen[k] = true
+	}
+	return nil
+}
+
+// MaxSeq is the largest config seq: 2^53-1, so every JSON implementation reads it exactly.
+const MaxSeq = 1<<53 - 1
+
+// Poll interval bounds and the most commands one heartbeat reply may carry.
+const (
+	MinPollAfterS  = 1
+	MaxPollAfterS  = 60
+	MaxCommands    = 32
+	MaxActionLen   = 32
+	MaxPairCodeLen = 32
+)
+
+// Validate checks a pairing start reply.
+func (p PairStarted) Validate() error {
+	if !ValidID(p.PairID) {
+		return fmt.Errorf("pair_id: not a valid id")
+	}
+	if p.Code == "" || len(p.Code) > MaxPairCodeLen {
+		return fmt.Errorf("code: empty or longer than %d bytes", MaxPairCodeLen)
+	}
+	if p.PollAfterS < MinPollAfterS || p.PollAfterS > MaxPollAfterS {
+		return fmt.Errorf("poll_after_s: %d is outside %d..%d", p.PollAfterS, MinPollAfterS, MaxPollAfterS)
+	}
+	return nil
+}
+
+// Validate checks a claimed pairing's reply.
+func (p PairResult) Validate() error {
+	if !ValidID(p.DeviceID) {
+		return fmt.Errorf("device_id: not a valid id")
+	}
+	return validateServerKeys(p.ServerKeys)
+}
+
+// Validate checks a command's envelope: its id and action name. It does not check the action is one the device
+// knows (an unknown action is answered as unsupported) or its args.
+func (c Command) Validate() error {
+	if !ValidID(c.ID) {
+		return fmt.Errorf("command id: not a valid id")
+	}
+	if c.Action == "" || len(c.Action) > MaxActionLen {
+		return fmt.Errorf("command action: empty or longer than %d bytes", MaxActionLen)
+	}
+	return nil
+}
+
+// Validate checks a heartbeat reply: at most MaxCommands commands, each valid.
+func (h HeartbeatReply) Validate() error {
+	if len(h.Commands) > MaxCommands {
+		return fmt.Errorf("commands: %d, at most %d", len(h.Commands), MaxCommands)
+	}
+	for _, c := range h.Commands {
+		if err := c.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -456,8 +528,8 @@ func (c Config) Validate() error {
 
 // Validate checks a release payload before the agent downloads anything.
 func (r Release) Validate() error {
-	if r.Version == "" || len(r.Version) > 64 {
-		return fmt.Errorf("version: empty or longer than 64 bytes")
+	if _, err := CompareVersions(r.Version, r.Version); err != nil || len(r.Version) > 64 {
+		return fmt.Errorf("version: %q is not a semver 2.0 version of at most 64 bytes", r.Version)
 	}
 	if r.Platform == "" {
 		return fmt.Errorf("platform: empty")

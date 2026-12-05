@@ -4,6 +4,7 @@ package protocol
 
 import (
 	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -14,7 +15,7 @@ func TestEnvelopeVector(t *testing.T) {
 	t.Parallel()
 	v := loadVectors(t)
 	for _, e := range v.Envelopes {
-		got, err := Seal(v.key(t, e.Signer), json.RawMessage(e.PayloadJSON))
+		got, err := seal(purposePrefix(e.Purpose), v.key(t, e.Signer), json.RawMessage(e.PayloadJSON))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -26,7 +27,10 @@ func TestEnvelopeVector(t *testing.T) {
 		}
 		var raw json.RawMessage
 		pub := v.key(t, e.Signer).Public().(ed25519.PublicKey)
-		if err := Open(got, []ed25519.PublicKey{pub}, &raw); err != nil || string(raw) != e.PayloadJSON {
+		if msg := hex.EncodeToString(envelopeMessage(purposePrefix(e.Purpose), []byte(e.PayloadJSON))); msg != e.MessageHex {
+			t.Errorf("%s: signed message %s, want %s", e.Name, msg, e.MessageHex)
+		}
+		if err := open(purposePrefix(e.Purpose), got, []ed25519.PublicKey{pub}, &raw); err != nil || string(raw) != e.PayloadJSON {
 			t.Errorf("%s: open: %v %s", e.Name, err, raw)
 		}
 	}
@@ -38,12 +42,12 @@ func TestSealOpenConfig(t *testing.T) {
 	key := v.key(t, "server")
 	vol := 40
 	in := Config{DeviceID: "dev_01", Seq: 3, App: App{Kind: AppNone}, Settings: Settings{Volume: &vol}}
-	env, err := Seal(key, in)
+	env, err := SealConfig(key, in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var out Config
-	if err := Open(env, []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, &out); err != nil {
+	if err := OpenConfig(env, []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, &out); err != nil {
 		t.Fatal(err)
 	}
 	if out.DeviceID != "dev_01" || out.Seq != 3 || *out.Settings.Volume != 40 {
@@ -69,6 +73,10 @@ func TestOpenRejects(t *testing.T) {
 	padded.Payload += "="
 	shortSig := good
 	shortSig.Sig = good.Sig[:10]
+	nonCanon := good
+	nonCanon.Payload = good.Payload[:20] + "\n" + good.Payload[20:]
+	crlfSig := good
+	crlfSig.Sig = good.Sig[:20] + "\r\n" + good.Sig[20:]
 	cases := []struct {
 		name string
 		env  Envelope
@@ -82,15 +90,17 @@ func TestOpenRejects(t *testing.T) {
 		{"short signature", shortSig, trusted, ErrBadSignature},
 		{"payload edited", edited, trusted, ErrBadSignature},
 		{"padded payload", padded, trusted, ErrBadSignature},
+		{"payload with a line break", nonCanon, trusted, ErrBadSignature},
+		{"signature with a line break", crlfSig, trusted, ErrBadSignature},
 		{"signed by another key but named as the trusted one", func() Envelope {
-			e, _ := Seal(v.key(t, "release"), json.RawMessage(`{"a":1}`))
+			e, _ := seal(configPrefix, v.key(t, "release"), json.RawMessage(`{"a":1}`))
 			e.KeyID = good.KeyID
 			return e
 		}(), trusted, ErrBadSignature},
 	}
 	for _, c := range cases {
 		var out Config
-		if err := Open(c.env, c.keys, &out); !errors.Is(err, c.want) {
+		if err := OpenConfig(c.env, c.keys, &out); !errors.Is(err, c.want) {
 			t.Errorf("%s: err %v, want %v", c.name, err, c.want)
 		}
 		if out.Seq != 0 {
@@ -105,7 +115,7 @@ func TestOpenAcceptsAnyTrustedKey(t *testing.T) {
 	env := *v.Envelopes[0].Envelope
 	keys := []ed25519.PublicKey{v.key(t, "release").Public().(ed25519.PublicKey), v.key(t, "server").Public().(ed25519.PublicKey)}
 	var out Config
-	if err := Open(env, keys, &out); err != nil || out.Seq != 7 {
+	if err := OpenConfig(env, keys, &out); err != nil || out.Seq != 7 {
 		t.Fatalf("err %v seq %d", err, out.Seq)
 	}
 }
@@ -114,9 +124,64 @@ func TestOpenIgnoresUnknownFields(t *testing.T) {
 	t.Parallel()
 	v := loadVectors(t)
 	key := v.key(t, "server")
-	env, _ := Seal(key, json.RawMessage(`{"device_id":"d","seq":1,"future":{"x":1}}`))
+	env, _ := seal(configPrefix, key, json.RawMessage(`{"device_id":"d","seq":1,"future":{"x":1}}`))
 	var out Config
-	if err := Open(env, []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, &out); err != nil || out.DeviceID != "d" {
+	if err := OpenConfig(env, []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, &out); err != nil || out.DeviceID != "d" {
 		t.Fatalf("err %v", err)
+	}
+}
+
+func TestEnvelopePurposesAreSeparate(t *testing.T) {
+	t.Parallel()
+	v := loadVectors(t)
+	skey := v.key(t, "server")
+	spub := []ed25519.PublicKey{skey.Public().(ed25519.PublicKey)}
+	cfg, err := SealConfig(skey, Config{DeviceID: "dev_01", Seq: 1, App: App{Kind: AppNone}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := SealRelease(skey, Release{Version: "0.1.1", Platform: "linux-amd64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c Config
+	var r Release
+	if err := OpenRelease(cfg, spub, &r); !errors.Is(err, ErrBadSignature) {
+		t.Errorf("config opened as a release: %v", err)
+	}
+	if err := OpenConfig(rel, spub, &c); !errors.Is(err, ErrBadSignature) {
+		t.Errorf("release opened as a config: %v", err)
+	}
+	if err := OpenRelease(rel, spub, &r); err != nil || r.Version != "0.1.1" {
+		t.Errorf("release: %v", err)
+	}
+}
+
+func TestRemoval(t *testing.T) {
+	t.Parallel()
+	v := loadVectors(t)
+	key := v.key(t, "server")
+	pub := []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}
+	env, err := SealRemoval(key, Removal{Removed: "dev_01"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, err := OpenRemoval(env, pub); err != nil || id != "dev_01" {
+		t.Fatalf("id %q err %v", id, err)
+	}
+	if _, err := OpenRemoval(env, []ed25519.PublicKey{v.key(t, "release").Public().(ed25519.PublicKey)}); !errors.Is(err, ErrUnknownKey) {
+		t.Errorf("untrusted key: %v", err)
+	}
+	cfg, _ := SealConfig(key, Config{DeviceID: "dev_01", Seq: 1, App: App{Kind: AppNone}})
+	if _, err := OpenRemoval(cfg, pub); err == nil {
+		t.Error("a config was accepted as a removal")
+	}
+	bad, _ := SealRemoval(key, Removal{Removed: "a b"})
+	if _, err := OpenRemoval(bad, pub); err == nil {
+		t.Error("removal of an invalid id accepted")
+	}
+	var c Config
+	if err := OpenConfig(env, pub, &c); err != nil || c.Validate() == nil {
+		t.Errorf("a removal validated as a config: %v", err)
 	}
 }

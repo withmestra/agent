@@ -44,23 +44,9 @@ func LoadPairing(d *state.Dir) (p Pairing, ok bool, err error) {
 	return p, ok, err
 }
 
-// validID reports whether s is an id in the protocol's grammar: 1 to 128 bytes of A-Z a-z 0-9 - _ .
-func validID(s string) bool {
-	if s == "" || len(s) > 128 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
-			return false
-		}
-	}
-	return true
-}
-
 // checkClaim validates a claimed pairing's reply before anything is saved.
 func checkClaim(r protocol.PairResult) error {
-	if !validID(r.DeviceID) {
+	if !protocol.ValidID(r.DeviceID) {
 		return errors.New("the server sent a device_id that is not a valid id")
 	}
 	if len(r.ServerKeys) == 0 || len(r.ServerKeys) > protocol.MaxServerKeys {

@@ -13,14 +13,25 @@ The keywords MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 - Bodies are JSON (`Content-Type: application/json`), UTF-8, with `snake_case` field names. A reader MUST ignore
   fields it does not know. A writer MUST NOT send a field with a different meaning from this document.
 - **base64url** means the URL-safe alphabet of RFC 4648 section 5 **without padding** (Go's
-  `base64.RawURLEncoding`). A reader MUST refuse padding and non-canonical encodings. Every binary value on the
-  wire (public keys, signatures, envelope payloads) uses it.
+  `base64.RawURLEncoding`). A reader MUST refuse padding, line breaks or any other character outside the alphabet,
+  and non-canonical trailing bits: the text must be exactly what an encoder would produce for the bytes it
+  decodes to. (Some decoders silently skip CR and LF; a reader MUST NOT.) Every binary value on the wire (public
+  keys, signatures, envelope payloads) uses it.
+- **Ids.** A `pair_id`, a `device_id` and a command `id` all use one grammar: 1 to 64 bytes of `A-Z a-z 0-9 - _`.
+  A server MUST issue only ids in that grammar and a device MUST refuse anything else (it uses them in paths and
+  headers). A pairing `code` is 1 to 32 bytes of printable text shown to people.
+- **Versions** (agent versions and release versions) are Semantic Versioning 2.0.0 strings **without** a `v`
+  prefix: `0.1.1`, `1.2.3-rc.1`. Precedence is as in semver 2.0.0 section 11, and build metadata (`+...`) is
+  ignored in comparisons. The Go package has `CompareVersions`.
+- **Body sizes.** Every JSON request or reply body is at most 1 MiB, except an envelope reply, which is at most
+  2 MiB (its payload is up to 1 MiB, base64url-encoded in JSON).
 - Keys and signatures are Ed25519 (RFC 8032). A public key on the wire is the 32 raw bytes, base64url.
 - A **key id** names a public key: the first 16 bytes of the SHA-256 of the 32 key bytes, as 32 lowercase hex
   digits.
 - Times are unix seconds (UTC) unless a field says otherwise.
 - Error replies are `{"error": "<code>"}` with an optional `"message"` for people. Codes used here: `clock`,
-  `signature`, `unknown_device`, `bad_request`, `too_large`, `not_found`, `expired`.
+  `signature`, `unknown_device`, `bad_request`, `too_large`, `not_found`, `expired`, and, in a command result's
+  `error` field, `unsupported`.
 - The device honours the system's proxy settings (`HTTPS_PROXY`, `NO_PROXY`) and certificate store; the protocol
   does not mention them again.
 
@@ -41,8 +52,7 @@ Every request after `POST /pair` carries
 Agent-Signature: v1 id=<id> ts=<ts> sig=<sig>
 ```
 
-- `id` is the `device_id`, or the `pair_id` for `GET /pair/{pair_id}`. It uses only `A-Z a-z 0-9 - _ .` and is at
-  most 128 bytes.
+- `id` is the `device_id`, or the `pair_id` for `GET /pair/{pair_id}`, in the id grammar above.
 - `ts` is the current unix time in seconds, decimal digits with no sign and no leading zeros.
 - `sig` is base64url of the Ed25519 signature, with the device key, over these bytes:
 
@@ -51,8 +61,10 @@ Agent-Signature: v1 id=<id> ts=<ts> sig=<sig>
 ```
 
   - `METHOD` is the upper-case HTTP method.
-  - `path?query` is the request target exactly as sent, starting with `/agent/v1`, including the query string if
-    there is one and nothing else (no scheme, host or fragment).
+  - `path?query` is the path and query exactly as sent on the request line, byte for byte, starting with
+    `/agent/v1`, with the query string if there is one and nothing else (no scheme, host or fragment). A server
+    MUST verify against the raw request target (in Go, `r.RequestURI`), not a re-encoded or normalised form, and a
+    proxy that rewrites the target breaks the signature.
   - `ts` is the same decimal text as in the header.
   - `hex(sha256(body))` is the lowercase hex SHA-256 of the request body bytes as sent; an empty body hashes the
     empty string.
@@ -61,17 +73,29 @@ Agent-Signature: v1 id=<id> ts=<ts> sig=<sig>
 The header has exactly these four space-separated parts, in this order.
 
 A server MUST verify the signature with the public key registered for `id`, then accept the request only if
-`|now - ts| <= 300` seconds (inclusive, ie. 300 s either way is accepted, 301 s is refused). A bad signature, a
-malformed header or an unknown `id` is `401` with `{"error":"signature"}` (`unknown_device` for an id it does
-not know). A request outside the clock window is `401` with `{"error":"clock"}`.
+`|now - ts| <= 300` seconds (inclusive: 300 s either way is accepted, 301 s is refused). A bad signature or a
+malformed header is `401` with `{"error":"signature"}`; an `id` the server does not know is `401` with
+`{"error":"unknown_device"}`. A request outside the clock window is `401` with `{"error":"clock"}`.
 
 A server SHOULD send a `Date` header on every reply. When a device gets `401 {"error":"clock"}` it computes the
 offset between the server's `Date` and its own clock and retries the request once with that offset applied to
 `ts`. This lets a device with no real-time clock, or a clock not yet synchronised at boot, recover. A device
 that still gets `clock` waits and tries again on its next cycle.
 
-A device that gets `401 {"error":"unknown_device"}` for its `device_id` has been removed from the server: it
-forgets its identity and starts pairing again.
+**An unsigned `401` never erases anything.** A `401 unknown_device` carries no signature, so anyone on the path
+(a TLS-intercepting proxy, say) can forge it. On `unknown_device` the device MUST keep its device key and its
+pinned server keys, back off (it retries no more often than every 60 s), and show that the server no longer
+knows it. It starts pairing again only after (a) a **removal**: `GET /config` answers `410` with an envelope whose
+payload is `{"removed": "<device_id>"}`, signed by a pinned server key and naming the device's own id, or (b) a
+local reset on the device.
+
+**Replay.** The signature covers no nonce, so a captured request can be sent again by anyone who captured it,
+for 300 s either side of its `ts`. This is accepted because every device route is idempotent or safe to repeat:
+`GET`s change nothing; a heartbeat only refreshes status; a command result is keyed by the command id (the
+server keeps the first and answers a repeat `204` without acting twice); screenshot and log uploads are
+keyed by the command id and replace the same object. A server MAY additionally refuse a repeated `(id, ts, sig)`
+within the window with `401 {"error":"signature"}`; a device never repeats a request with the same `ts` except
+the one clock retry, which changes `ts`.
 
 ## Signed envelopes
 
@@ -84,13 +108,20 @@ Configs and releases are delivered in an envelope the device verifies before act
 `sig` is the Ed25519 signature over
 
 ```
-"mestra-agent-envelope-v1\n" + payload bytes
+prefix + payload bytes
 ```
+
+with the prefix chosen by purpose, so a signature made for one purpose never verifies as another:
+
+| envelope | prefix | key |
+| --- | --- | --- |
+| config, removal | `"mestra-agent-config-v1\n"` | a server key |
+| release | `"mestra-agent-release-v1\n"` | a release key |
 
 where the payload bytes are the decoded `payload` (the exact bytes that were signed; they are not re-encoded
 before checking). The device looks up `key_id` among the keys it trusts for that kind of envelope (server keys
-for a config, release keys for a release); an unknown id, a bad signature or a payload over 1 MiB (decoded) is
-refused, and nothing in the payload is used. The envelope carries no time, so a device with a wrong clock can
+for a config or removal, release keys for a release); an unknown id, a bad signature or a payload over 1 MiB
+(decoded) is refused, and nothing in the payload is used. The envelope carries no time, so a device with a wrong clock can
 still verify it.
 
 ## Routes
@@ -115,8 +146,8 @@ Reply `201`:
 {"pair_id": "<id>", "code": "<short code>", "poll_after_s": 5}
 ```
 
-The device shows `code` full screen. An operator claims the code on the server. The device polls
-`GET /pair/{pair_id}` no sooner than `poll_after_s` seconds later, and after that at that interval.
+`poll_after_s` is 1 to 60. The device shows `code` full screen. An operator claims the code on the server. The
+device polls `GET /pair/{pair_id}` no sooner than `poll_after_s` seconds later, and after that at that interval.
 
 ### `GET /pair/{pair_id}`
 
@@ -129,7 +160,8 @@ Signed with `id=<pair_id>`, using the device key from `POST /pair`.
   {"device_id": "<id>", "server_keys": ["<base64url public key>", "..."]}
   ```
 
-  `server_keys` has at least one and at most 8 keys. The device stores the id and pins the keys.
+  `device_id` is in the id grammar. `server_keys` has 1 to 8 distinct keys. The device stores the id and pins
+  the keys. A reply that breaks either rule is refused.
 - `410` `{"error":"expired"}`: the code expired; the device starts over with a new `POST /pair`.
 
 ### `GET /config`
@@ -137,6 +169,9 @@ Signed with `id=<pair_id>`, using the device key from `POST /pair`.
 Signed with `id=<device_id>`. The device sends `If-None-Match` with the `ETag` of the config it holds, if any.
 
 - `304`: unchanged.
+- `410`: the device was removed. The body is a removal envelope (payload `{"removed": "<device_id>"}`, signed by
+  a pinned server key, purpose `config`). The device acts on it only if it verifies and names its own id; see
+  "An unsigned 401 never erases anything".
 - `200`: an envelope, signed by one of the current server keys, with an `ETag` header, whose payload is
 
   ```json
@@ -144,11 +179,14 @@ Signed with `id=<device_id>`. The device sends `If-None-Match` with the `ETag` o
   ```
 
   - `device_id` MUST be the requesting device's id; otherwise the config is refused.
-  - `seq` is an integer of 1 or more that the server increases with every config it issues. The device refuses
-    a config whose `seq` is not greater than the one it last accepted (this stops an old signed config being
-    replayed), and keeps the stored config.
-  - `server_keys` is optional. When present it **replaces** the pinned set (key rotation): the same config
-    must be signed by a key in the set the device already holds. At most 8 keys.
+  - `seq` is an integer from 1 to 2^53 - 1 that the server increases with every config it issues. The device
+    refuses a config whose `seq` is not greater than the one it last accepted (this stops an old signed config
+    being replayed), and keeps the stored config. `seq` belongs to one pairing: it starts again from 1 when the
+    device pairs again, and the device forgets the old value when it re-pairs. A new `ETag` always comes with a
+    greater `seq`.
+  - `server_keys` is optional. When present it **replaces** the pinned set (key rotation) and has 1 to 8
+    distinct keys (an empty list is refused): the same config must be signed by a key in the set the device
+    already holds.
   - A config that fails validation below is refused as a whole.
 
 **`app`** is one of
@@ -179,15 +217,17 @@ against the signed config, and refuses it if either differs. Switching the app i
 | field | meaning |
 | --- | --- |
 | `profile_id` | the id of a built-in panel profile |
-| `profile` | or an inline panel profile (the JSON document the Panels module parses, at most 32 KiB); exactly one of `profile_id` and `profile` |
+| `profile` | or an inline panel profile (the JSON document the Panels module parses, at most 32 KiB, which is that module's `MaxProfileBytes`); exactly one of `profile_id` and `profile` |
 | `transport` | `serial` or `lan`; the profile must support it |
-| `port` | serial only: the serial port name, `COM1` to `COM256` on Windows or a device path such as `/dev/ttyUSB0` on Linux and macOS |
+| `port` | serial only: the serial port name: `COM1` to `COM256` on Windows; on Linux and macOS a device path under `/dev/tty*` (such as `/dev/ttyUSB0`) or `/dev/serial/by-id/*`. No other `/dev` path is accepted |
 | `baud` | serial only: one of the profile's speeds |
 | `host` | lan only: a literal private IP address and the profile's control port in canonical form, `192.168.1.20:4352`; no names, loopback or link-local addresses |
 | `set_id` | the panel's set id, within the profile's range |
 | `extra_ports` | up to 16 extra control ports (1 to 65535) the operator approves beyond the panel makers' documented ones |
 
-The device applies the Panels module's own validation and its local-subnet rule for LAN panels.
+The device applies the Panels module's own validation and its local-subnet rule for LAN panels. The profile
+format, built-in profile ids and safety rules are defined by Mestra Panels:
+<https://github.com/withmestra/panels/blob/v0.1.1/SPEC.md>.
 
 ### `POST /heartbeat`
 
@@ -216,8 +256,9 @@ Reply `200`:
 {"commands": [{"id": "c1", "action": "volume", "args": {"level": 30}}], "config_etag": "\"abc\""}
 ```
 
-The device fetches the config again when `config_etag` differs from the `ETag` of the config it holds. `commands`
-may be empty. A server MUST NOT deliver a command twice once its result has been posted; a device MAY see a
+The device fetches the config again when `config_etag` differs from the `ETag` of the config it holds; the two
+are compared byte for byte, quotes included. `commands` may be empty and has at most 32 entries; each `id` is in
+the id grammar. The device runs the commands of one reply in order. A server MUST NOT deliver a command twice once its result has been posted; a device MAY see a
 command again if it did not post a result, and an action SHOULD be safe to repeat.
 
 ### Commands
@@ -238,7 +279,7 @@ An unknown action is answered with `ok: false`, `error: "unsupported"`.
 ### `POST /commands/{id}/result`
 
 Signed. Request `{"ok": true, "error": "", "detail": ""}`; `error` is a short code or message when `ok` is
-false, `detail` is free text. Reply `204`. `404` if the id is not a pending command of this device.
+false, `detail` is free text. Reply `204`. `404` if the id is not a command of this device; a repeat of a result already posted is `204` and changes nothing.
 
 ### `PUT /screenshots/{command_id}`
 
@@ -248,7 +289,7 @@ the limit. The device then posts the command's result.
 ### `PUT /logs/{command_id}`
 
 Signed. Body is gzip-compressed text (`Content-Type: application/gzip`), at most 5 MiB (5242880 bytes). Reply
-`204`; `413` over the limit.
+`204`; `413` over the limit. The device then posts the command's result, as for screenshots.
 
 ### `GET /release?platform=<platform>`
 
@@ -261,8 +302,11 @@ Signed. `platform` is `<os>-<arch>`, for example `linux-amd64`.
   {"version": "0.1.1", "platform": "linux-amd64", "url": "https://cdn.example.com/agent-0.1.1", "sha256": "<64 lowercase hex>", "size": 9123456}
   ```
 
-  `url` is `https`; `sha256` and `size` describe the file to download. The device refuses a release for another
-  platform and one whose hash or size does not match the download. A bundle app is not a release: its integrity
+  `version` is a semver 2.0.0 string without a `v` prefix. `url` is `https`; `sha256` and `size` describe the
+  file to download. The device refuses a release for another platform and one whose hash or size does not match
+  the download. **The device MUST refuse a release whose version is not greater than its own** (by the
+  precedence rule above), so a captured old release cannot be replayed to downgrade it; a device whose own
+  version is not a valid semver (a development build) installs no release. A bundle app is not a release: its integrity
   comes from the hash pinned in the config envelope.
 
 ## Limits
@@ -274,6 +318,11 @@ Signed. `platform` is `<os>-<arch>`, for example `linux-amd64`.
 | screenshot upload | 10 MiB |
 | log upload | 5 MiB |
 | envelope payload (decoded) | 1 MiB |
+| JSON body | 1 MiB (envelope reply 2 MiB) |
+| commands per heartbeat reply | 32 |
+| `poll_after_s` | 1 to 60 |
+| config `seq` | 1 to 2^53 - 1 |
+| ids | 1 to 64 bytes |
 | server keys in a config or at pairing | 8 |
 | `on_off` windows | 32 |
 | inline panel profile | 32 KiB |

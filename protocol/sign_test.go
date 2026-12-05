@@ -31,13 +31,18 @@ type vectorRequest struct {
 	PathQuery string `json:"path_query"`
 	Body      string `json:"body"`
 	Header    string `json:"header,omitempty"`
+	// MessageHex is the exact byte string the device key signs, as hex.
+	MessageHex string `json:"message_hex,omitempty"`
 }
 
 type vectorEnvelope struct {
 	Name        string    `json:"name"`
 	Signer      string    `json:"signer"`
+	Purpose     string    `json:"purpose"` // config (also removals) or release
 	PayloadJSON string    `json:"payload_json"`
 	Envelope    *Envelope `json:"envelope,omitempty"`
+	// MessageHex is the exact byte string the signer signs, as hex.
+	MessageHex string `json:"message_hex,omitempty"`
 }
 
 type vectorFile struct {
@@ -53,6 +58,13 @@ var (
 	vectors     vectorFile
 	vectorsErr  error
 )
+
+func purposePrefix(p string) string {
+	if p == "release" {
+		return releasePrefix
+	}
+	return configPrefix
+}
 
 func (v *vectorFile) key(t testing.TB, name string) ed25519.PrivateKey {
 	t.Helper()
@@ -86,9 +98,11 @@ func loadVectors(t testing.TB) *vectorFile {
 		}
 		for i, r := range vectors.Requests {
 			vectors.Requests[i].Header = SignRequest(vectors.key(t, "device"), r.ID, r.TS, r.Method, r.PathQuery, []byte(r.Body))
+			vectors.Requests[i].MessageHex = hex.EncodeToString(requestMessage(r.TS, r.Method, r.PathQuery, []byte(r.Body)))
 		}
 		for i, e := range vectors.Envelopes {
-			env, err := Seal(vectors.key(t, e.Signer), json.RawMessage(e.PayloadJSON))
+			env, err := seal(purposePrefix(e.Purpose), vectors.key(t, e.Signer), json.RawMessage(e.PayloadJSON))
+			vectors.Envelopes[i].MessageHex = hex.EncodeToString(envelopeMessage(purposePrefix(e.Purpose), []byte(e.PayloadJSON)))
 			if err != nil {
 				vectorsErr = err
 				return
@@ -109,6 +123,10 @@ func TestSignRequestVector(t *testing.T) {
 	v := loadVectors(t)
 	for _, r := range v.Requests {
 		got := SignRequest(v.key(t, "device"), r.ID, r.TS, r.Method, r.PathQuery, []byte(r.Body))
+		msg := hex.EncodeToString(requestMessage(r.TS, r.Method, r.PathQuery, []byte(r.Body)))
+		if msg != r.MessageHex || !strings.HasPrefix(string(requestMessage(r.TS, r.Method, r.PathQuery, nil)), "mestra-agent-v1\n"+r.Method+"\n") {
+			t.Errorf("%s: signed message %s, want %s", r.Name, msg, r.MessageHex)
+		}
 		if r.Header == "" || got != r.Header {
 			t.Errorf("%s: header\n got %q\nwant %q", r.Name, got, r.Header)
 		}
@@ -200,6 +218,21 @@ func TestVerifyRequestRejects(t *testing.T) {
 	}
 }
 
+func TestDecodeRefusesNonCanonical(t *testing.T) {
+	t.Parallel()
+	for _, bad := range []string{"AAAA\nAAAA", "AAAA\r\nAAAA", "AAAA=", "AB", "AA\n", "A", "+/+/", "AAAA ", "AAAAA"} {
+		if b, err := Decode(bad); err == nil {
+			t.Errorf("Decode(%q) = %x, accepted", bad, b)
+		}
+	}
+	if b, err := Decode(""); err != nil || len(b) != 0 {
+		t.Errorf("empty: %v", err)
+	}
+	if b, err := Decode("AAAA"); err != nil || len(b) != 3 {
+		t.Errorf("AAAA: %v", err)
+	}
+}
+
 func TestParsePublicKey(t *testing.T) {
 	t.Parallel()
 	v := loadVectors(t)
@@ -208,7 +241,8 @@ func TestParsePublicKey(t *testing.T) {
 	if err != nil || !pub.Equal(got) {
 		t.Fatalf("round trip: %v", err)
 	}
-	for _, bad := range []string{"", "AAAA", EncodePublicKey(pub) + "=", strings.ToUpper(EncodePublicKey(pub)) + "!"} {
+	enc := EncodePublicKey(pub)
+	for _, bad := range []string{"", "AAAA", enc + "=", enc[:20] + "\n" + enc[20:], enc[:20] + "\r\n" + enc[20:], " " + enc, enc + "\n", strings.ToUpper(EncodePublicKey(pub)) + "!"} {
 		if _, err := ParsePublicKey(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}

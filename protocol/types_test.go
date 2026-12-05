@@ -107,10 +107,10 @@ func TestPanelSettingsSerialAndInline(t *testing.T) {
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("serial: %v", err)
 	}
-	for name, port := range map[string]string{"com": "COM3", "empty": "", "traversal": "/dev/../etc/x", "outside dev": "/tmp/x", "com0": "COM0", "com257": "COM257", "com leading zero": "COM03"} {
+	for name, port := range map[string]string{"com": "COM3", "empty": "", "traversal": "/dev/../etc/x", "outside dev": "/tmp/x", "tty by id": "/dev/serial/by-id/usb-FTDI_1-if00-port0", "disk": "/dev/sda", "null": "/dev/null", "mem": "/dev/mem", "bare tty": "/dev/tty", "com0": "COM0", "com257": "COM257", "com leading zero": "COM03"} {
 		p := ok
 		p.Port = port
-		if err := p.Validate(); (err == nil) != (name == "com") {
+		if err := p.Validate(); (err == nil) != (name == "com" || name == "tty by id") {
 			t.Errorf("port %s (%q): %v", name, port, err)
 		}
 	}
@@ -181,12 +181,16 @@ func TestConfigAndReleaseValidate(t *testing.T) {
 	}
 	mut := func(f func(c *Config)) Config { c := good; f(&c); return c }
 	for name, c := range map[string]Config{
-		"no device id":   mut(func(c *Config) { c.DeviceID = "" }),
-		"seq zero":       mut(func(c *Config) { c.Seq = 0 }),
-		"bad app":        mut(func(c *Config) { c.App = App{Kind: "x"} }),
-		"bad settings":   mut(func(c *Config) { c.Settings.HeartbeatS = 5 }),
-		"bad server key": mut(func(c *Config) { c.ServerKeys = []string{"nope"} }),
-		"too many keys":  mut(func(c *Config) { c.ServerKeys = make([]string, MaxServerKeys+1) }),
+		"no device id":        mut(func(c *Config) { c.DeviceID = "" }),
+		"seq zero":            mut(func(c *Config) { c.Seq = 0 }),
+		"bad app":             mut(func(c *Config) { c.App = App{Kind: "x"} }),
+		"bad settings":        mut(func(c *Config) { c.Settings.HeartbeatS = 5 }),
+		"empty server keys":   mut(func(c *Config) { c.ServerKeys = []string{} }),
+		"repeated server key": mut(func(c *Config) { c.ServerKeys = []string{srv, srv} }),
+		"seq too big":         mut(func(c *Config) { c.Seq = MaxSeq + 1 }),
+		"id with dot":         mut(func(c *Config) { c.DeviceID = "dev.01" }),
+		"bad server key":      mut(func(c *Config) { c.ServerKeys = []string{"nope"} }),
+		"too many keys":       mut(func(c *Config) { c.ServerKeys = make([]string, MaxServerKeys+1) }),
 	} {
 		if c.Validate() == nil {
 			t.Errorf("%s accepted", name)
@@ -206,6 +210,62 @@ func TestConfigAndReleaseValidate(t *testing.T) {
 	} {
 		if r.Validate() == nil {
 			t.Errorf("release %s accepted", name)
+		}
+	}
+}
+
+func TestIDGrammar(t *testing.T) {
+	t.Parallel()
+	for id, ok := range map[string]bool{"a": true, "dev_01": true, "A-b_9": true, strings.Repeat("x", 64): true,
+		"": false, strings.Repeat("x", 65): false, "a.b": false, "a b": false, "a/b": false, "a\n": false, "é": false} {
+		if ValidID(id) != ok {
+			t.Errorf("ValidID(%q) = %v", id, !ok)
+		}
+	}
+	if _, err := HeaderID("v1 id=a.b ts=1 sig=" + Encode(make([]byte, 64))); err == nil {
+		t.Error("HeaderID accepted a dotted id")
+	}
+	if _, err := HeaderID("v1 id=" + strings.Repeat("x", 65) + " ts=1 sig=" + Encode(make([]byte, 64))); err == nil {
+		t.Error("HeaderID accepted a 65-byte id")
+	}
+}
+
+func TestPairAndHeartbeatValidate(t *testing.T) {
+	t.Parallel()
+	v := loadVectors(t)
+	k := EncodePublicKey(v.key(t, "server").Public().(ed25519.PublicKey))
+	if err := (PairStarted{PairID: "p1", Code: "ABC123", PollAfterS: 5}).Validate(); err != nil {
+		t.Errorf("pair started: %v", err)
+	}
+	for name, p := range map[string]PairStarted{
+		"bad id": {PairID: "p 1", Code: "x", PollAfterS: 5}, "no code": {PairID: "p1", PollAfterS: 5},
+		"poll 0": {PairID: "p1", Code: "x"}, "poll 61": {PairID: "p1", Code: "x", PollAfterS: 61},
+	} {
+		if p.Validate() == nil {
+			t.Errorf("pair started %s accepted", name)
+		}
+	}
+	if err := (PairResult{DeviceID: "d1", ServerKeys: []string{k}}).Validate(); err != nil {
+		t.Errorf("pair result: %v", err)
+	}
+	for name, p := range map[string]PairResult{
+		"no keys": {DeviceID: "d1"}, "empty keys": {DeviceID: "d1", ServerKeys: []string{}}, "bad id": {DeviceID: "", ServerKeys: []string{k}},
+		"9 keys": {DeviceID: "d1", ServerKeys: make([]string, 9)}, "bad key": {DeviceID: "d1", ServerKeys: []string{"x"}},
+	} {
+		if p.Validate() == nil {
+			t.Errorf("pair result %s accepted", name)
+		}
+	}
+	cmd := Command{ID: "c1", Action: "reboot"}
+	if err := (HeartbeatReply{Commands: []Command{cmd}}).Validate(); err != nil {
+		t.Errorf("heartbeat reply: %v", err)
+	}
+	if (HeartbeatReply{Commands: make([]Command, MaxCommands+1)}).Validate() == nil {
+		t.Error("33 commands accepted")
+	}
+	for name, c := range map[string]Command{"no id": {Action: "x"}, "dotted id": {ID: "c.1", Action: "x"}, "no action": {ID: "c1"}} {
+		if c.Validate() == nil {
+			t.Errorf("command %s accepted", name)
 		}
 	}
 }

@@ -167,7 +167,7 @@ func (c *client) config() (protocol.Config, *httptest.ResponseRecorder) {
 	wantStatus(c.t, rec, 200)
 	var cfg protocol.Config
 	keys := c.e.srv.ServerPublicKeys()
-	if err := protocol.Open(decode[protocol.Envelope](c.t, rec), keys, &cfg); err != nil {
+	if err := protocol.OpenConfig(decode[protocol.Envelope](c.t, rec), keys, &cfg); err != nil {
 		c.t.Fatalf("open config: %v", err)
 	}
 	return cfg, rec
@@ -541,11 +541,11 @@ func TestRelease(t *testing.T) {
 	wantStatus(t, rec, 200)
 	var got protocol.Release
 	envl := decode[protocol.Envelope](t, rec)
-	if err := protocol.Open(envl, []ed25519.PublicKey{e.releaseKey.Public().(ed25519.PublicKey)}, &got); err != nil || got != rel {
+	if err := protocol.OpenRelease(envl, []ed25519.PublicKey{e.releaseKey.Public().(ed25519.PublicKey)}, &got); err != nil || got != rel {
 		t.Fatalf("release %+v err %v", got, err)
 	}
 	// It is not signed by the server key.
-	if err := protocol.Open(envl, e.srv.ServerPublicKeys(), &got); err == nil {
+	if err := protocol.OpenRelease(envl, e.srv.ServerPublicKeys(), &got); err == nil {
 		t.Fatal("release verifies with the server key")
 	}
 	wantStatus(t, c.do("GET", "/release?platform=linux-arm64", nil), 204)
@@ -572,7 +572,7 @@ func TestKeyRotation(t *testing.T) {
 	rec := c.do("GET", "/config", nil)
 	wantStatus(t, rec, 200)
 	var cfg protocol.Config
-	if err := protocol.Open(decode[protocol.Envelope](t, rec), old, &cfg); err != nil {
+	if err := protocol.OpenConfig(decode[protocol.Envelope](t, rec), old, &cfg); err != nil {
 		t.Fatalf("rotation config not signed by the old key: %v", err)
 	}
 	want := []string{protocol.EncodePublicKey(k1.Public().(ed25519.PublicKey)), protocol.EncodePublicKey(k2.Public().(ed25519.PublicKey))}
@@ -589,13 +589,13 @@ func TestKeyRotation(t *testing.T) {
 	}
 	rec = c.do("GET", "/config", nil)
 	var next protocol.Config
-	if err := protocol.Open(decode[protocol.Envelope](t, rec), []ed25519.PublicKey{k1.Public().(ed25519.PublicKey)}, &next); err != nil || next.Seq != 3 {
+	if err := protocol.OpenConfig(decode[protocol.Envelope](t, rec), []ed25519.PublicKey{k1.Public().(ed25519.PublicKey)}, &next); err != nil || next.Seq != 3 {
 		t.Fatalf("next config %+v err %v", next, err)
 	}
 	if len(next.ServerKeys) != 0 {
 		t.Fatalf("keys repeated: %v", next.ServerKeys)
 	}
-	if err := protocol.Open(decode[protocol.Envelope](t, rec), old, &next); err == nil {
+	if err := protocol.OpenConfig(decode[protocol.Envelope](t, rec), old, &next); err == nil {
 		t.Fatal("still signed with the old key")
 	}
 }
@@ -612,7 +612,7 @@ func TestKeyRotationBeforeDeviceFetches(t *testing.T) {
 	e.srv.RotateKeys([]ed25519.PrivateKey{k2})
 	e.srv.SetConfig(devID, protocol.App{Kind: protocol.AppNone}, protocol.Settings{})
 	var cfg protocol.Config
-	if err := protocol.Open(decode[protocol.Envelope](t, c.do("GET", "/config", nil)), old, &cfg); err != nil {
+	if err := protocol.OpenConfig(decode[protocol.Envelope](t, c.do("GET", "/config", nil)), old, &cfg); err != nil {
 		t.Fatalf("not signed by the key the device pins: %v", err)
 	}
 	if len(cfg.ServerKeys) != 1 || cfg.ServerKeys[0] != protocol.EncodePublicKey(k2.Public().(ed25519.PublicKey)) {
@@ -636,7 +636,7 @@ func TestKeyRotationBetweenClaimAndPoll(t *testing.T) {
 	}
 	c.id = devID
 	var cfg protocol.Config
-	if err := protocol.Open(decode[protocol.Envelope](t, c.do("GET", "/config", nil)), e.srv.ServerPublicKeys(), &cfg); err != nil {
+	if err := protocol.OpenConfig(decode[protocol.Envelope](t, c.do("GET", "/config", nil)), e.srv.ServerPublicKeys(), &cfg); err != nil {
 		t.Fatalf("config not signed by a pinned key: %v", err)
 	}
 }
@@ -786,4 +786,28 @@ func TestAdminReleaseAndRotate(t *testing.T) {
 	if got := decode[map[string][]string](t, rec)["server_keys"]; len(got) != 3 {
 		t.Fatalf("rotate %v", got)
 	}
+}
+
+func TestRemoveAnswersConfigWithSignedRemoval(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	c := e.newClient(t)
+	devID := c.pair()
+	if _, err := e.srv.SetConfig(devID, protocol.App{Kind: protocol.AppNone}, protocol.Settings{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.srv.Remove("ghost"); err != ErrUnknownDevice {
+		t.Fatalf("Remove(ghost) = %v", err)
+	}
+	if err := e.srv.Remove(devID); err != nil {
+		t.Fatal(err)
+	}
+	rec := c.do("GET", "/config", nil)
+	wantStatus(t, rec, 410)
+	id, err := protocol.OpenRemoval(decode[protocol.Envelope](t, rec), e.srv.ServerPublicKeys())
+	if err != nil || id != devID {
+		t.Fatalf("removal id %q err %v", id, err)
+	}
+	// The device is still known, so its other requests verify.
+	wantStatus(t, c.do("GET", "/release?platform=linux-amd64", nil), 204)
 }
