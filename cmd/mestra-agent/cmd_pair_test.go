@@ -5,7 +5,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -89,5 +91,38 @@ func TestPairCommandArguments(t *testing.T) {
 	runPair(context.Background(), []string{"--server", "http://a.example.com", "--state", t.TempDir()}, &out, &errb, sleep)
 	if !strings.Contains(errb.String(), "https") {
 		t.Errorf("stderr %q does not explain", errb.String())
+	}
+}
+
+func TestResetCommand(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d, _ := state.Open(dir)
+	for _, f := range []string{agent.PairingFile, agent.ConfigFile, "device.key", agent.PendingFile, "keep.txt"} {
+		if err := d.WriteFile(f, []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, errb bytes.Buffer
+	if code := runReset([]string{"--state", dir}, &out, &errb); code != 2 {
+		t.Fatalf("without --yes: exit %d, want 2", code)
+	}
+	if _, err := os.Stat(d.Path(agent.PairingFile)); err != nil {
+		t.Fatal("erased without confirmation")
+	}
+	if code := runReset([]string{"--yes", "--state", dir}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	for _, f := range []string{agent.PairingFile, agent.ConfigFile, "device.key", agent.PendingFile} {
+		if _, err := os.Stat(d.Path(f)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s survived reset", f)
+		}
+	}
+	if _, err := os.Stat(d.Path("keep.txt")); err != nil {
+		t.Error("an unrelated file was removed")
+	}
+	// Dispatch and a second run on an empty directory both work.
+	if code := run(context.Background(), []string{"reset", "--yes", "--state", dir}, &out, &errb); code != 0 {
+		t.Fatalf("second reset exit %d", code)
 	}
 }

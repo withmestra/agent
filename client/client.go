@@ -32,6 +32,8 @@ var (
 	ErrUnknownDevice = errors.New("client: the server does not know this device")
 	// ErrPairExpired: the pairing code expired; start pairing again.
 	ErrPairExpired = errors.New("client: the pairing code expired")
+	// ErrBadReply: the server's reply does not follow the protocol.
+	ErrBadReply = errors.New("client: the server's reply does not follow the protocol")
 	// ErrNotFound: the server answered 404.
 	ErrNotFound = errors.New("client: not found")
 )
@@ -68,7 +70,7 @@ const (
 )
 
 // ValidateBaseURL checks a server URL: https, or http for a loopback host (a server on the same machine, for
-// testing). It has a host and no credentials, query or fragment.
+// testing). It has a host and no credentials, path, query or fragment.
 func ValidateBaseURL(s string) error {
 	u, err := url.Parse(s)
 	if err != nil {
@@ -79,6 +81,9 @@ func ValidateBaseURL(s string) error {
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("server URL: must not carry credentials, a query or a fragment")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return errors.New("server URL: must not have a path; the protocol's routes start at /agent/v1")
 	}
 	switch u.Scheme {
 	case "https":
@@ -105,7 +110,7 @@ type Client struct {
 	http   *http.Client
 }
 
-// New returns a client for the server at baseURL (scheme and host). id is the
+// New returns a client for the server at baseURL (scheme and host, no path). id is the
 // device_id; it may be empty for a client that only pairs. now is the device clock.
 func New(baseURL string, key ed25519.PrivateKey, id string, now func() time.Time) *Client {
 	if now == nil {
@@ -284,8 +289,8 @@ func (c *Client) Pair(ctx context.Context, req protocol.PairRequest) (protocol.P
 	if err := decode(rep, &out); err != nil {
 		return out, err
 	}
-	if out.PairID == "" || out.Code == "" {
-		return out, errors.New("client: pairing reply has no pair_id or code")
+	if err := out.Validate(); err != nil {
+		return protocol.PairStarted{}, fmt.Errorf("%w: pairing reply: %v", ErrBadReply, err)
 	}
 	return out, nil
 }

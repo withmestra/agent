@@ -373,6 +373,8 @@ func TestValidateBaseURL(t *testing.T) {
 		"https://":                       false,
 		"https://u:p@agent.example.com":  false,
 		"https://agent.example.com/?x=1": false,
+		"https://agent.example.com/":     true,
+		"https://agent.example.com/x":    false,
 		"agent.example.com":              false,
 		"":                               false,
 	} {
@@ -396,5 +398,36 @@ func TestConfigRemoved(t *testing.T) {
 	got, err := protocol.OpenRemoval(rep.Envelope, e.srv.ServerPublicKeys())
 	if err != nil || got != c.id {
 		t.Fatalf("OpenRemoval = %q, %v", got, err)
+	}
+}
+
+func TestPairRefusesAMalformedReply(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{
+		"no code":       `{"pair_id":"p1","code":"","poll_after_s":5}`,
+		"bad id":        `{"pair_id":"p 1","code":"1","poll_after_s":5}`,
+		"poll too soon": `{"pair_id":"p1","code":"1","poll_after_s":0}`,
+		"poll too late": `{"pair_id":"p1","code":"1","poll_after_s":61}`,
+		"code too long": `{"pair_id":"p1","code":"` + strings.Repeat("1", 33) + `","poll_after_s":5}`,
+	} {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(201)
+			_, _ = w.Write([]byte(body))
+		}))
+		c := New(ts.URL, newKey(t), "", epochNow)
+		if _, err := c.Pair(context.Background(), protocol.PairRequest{}); !errors.Is(err, ErrBadReply) {
+			t.Errorf("%s: err = %v, want ErrBadReply", name, err)
+		}
+		ts.Close()
+	}
+}
+
+func TestNotFoundOnPair(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(http.NotFoundHandler())
+	defer ts.Close()
+	c := New(ts.URL, newKey(t), "", epochNow)
+	if _, err := c.Pair(context.Background(), protocol.PairRequest{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
 	}
 }

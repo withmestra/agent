@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -254,19 +255,26 @@ func TestPairRefusedRequestIsAnError(t *testing.T) {
 
 func TestPairRefusesABadClaim(t *testing.T) {
 	t.Parallel()
-	good := protocol.EncodePublicKey(ed25519.PublicKey(make([]byte, 32)))
-	nine := make([]string, 9)
-	for i := range nine {
-		nine[i] = good
+	keyN := func(i byte) string {
+		return protocol.EncodePublicKey(ed25519.NewKeyFromSeed(slices.Repeat([]byte{i}, 32)).Public().(ed25519.PublicKey))
+	}
+	good := keyN(1)
+	list := func(n int) string {
+		var ks []string
+		for i := 0; i < n; i++ {
+			ks = append(ks, `"`+keyN(byte(i+1))+`"`)
+		}
+		return strings.Join(ks, ",")
 	}
 	for name, body := range map[string]string{
-		"no keys":      `{"device_id":"dev-1","server_keys":[]}`,
-		"missing keys": `{"device_id":"dev-1"}`,
-		"bad key":      `{"device_id":"dev-1","server_keys":["not a key"]}`,
-		"too many":     `{"device_id":"dev-1","server_keys":["` + nine[0] + `","` + nine[0] + `","` + nine[0] + `","` + nine[0] + `","` + nine[0] + `","` + nine[0] + `","` + nine[0] + `","` + nine[0] + `","` + nine[0] + `"]}`,
-		"bad id":       `{"device_id":"dev 1","server_keys":["` + good + `"]}`,
-		"empty id":     `{"device_id":"","server_keys":["` + good + `"]}`,
-		"long id":      `{"device_id":"` + string(slices.Repeat([]byte("a"), 129)) + `","server_keys":["` + good + `"]}`,
+		"no keys":        `{"device_id":"dev-1","server_keys":[]}`,
+		"missing keys":   `{"device_id":"dev-1"}`,
+		"bad key":        `{"device_id":"dev-1","server_keys":["not a key"]}`,
+		"too many":       `{"device_id":"dev-1","server_keys":[` + list(9) + `]}`,
+		"duplicate keys": `{"device_id":"dev-1","server_keys":["` + good + `","` + good + `"]}`,
+		"bad id":         `{"device_id":"dev 1","server_keys":["` + good + `"]}`,
+		"empty id":       `{"device_id":"","server_keys":["` + good + `"]}`,
+		"long id":        `{"device_id":"` + strings.Repeat("a", 129) + `","server_keys":["` + good + `"]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -321,5 +329,124 @@ func TestPairNewRefusesPlainHTTPToARemoteHost(t *testing.T) {
 	}
 	if _, err := os.Stat(d.Path("device.key")); err == nil {
 		t.Fatal("a key was created before the URL was checked")
+	}
+}
+
+func TestPairAcceptsEightDistinctKeys(t *testing.T) {
+	t.Parallel()
+	var ks []string
+	for i := 0; i < 8; i++ {
+		ks = append(ks, `"`+protocol.EncodePublicKey(ed25519.NewKeyFromSeed(slices.Repeat([]byte{byte(i + 1)}, 32)).Public().(ed25519.PublicKey))+`"`)
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == "POST" {
+			w.WriteHeader(201)
+			_, _ = w.Write([]byte(`{"pair_id":"p","code":"111111","poll_after_s":5}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"device_id":"dev-1","server_keys":[` + strings.Join(ks, ",") + `]}`))
+	}))
+	defer ts.Close()
+	d, _ := state.Open(t.TempDir())
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	if err := Pair(context.Background(), client.New(ts.URL, key, "", time.Now), func(string) {}, d,
+		func(context.Context, time.Duration) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPairRemovesAnOldConfig(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	if err := r.dir.WriteJSON(ConfigFile, map[string]string{"old": "config"}); err != nil {
+		t.Fatal(err)
+	}
+	sleep := r.sleeper(func(int) error { _, err := r.srv.Claim(r.lastCode()); return err })
+	if err := Pair(context.Background(), r.c, r.show, r.dir, sleep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(r.dir.Path(ConfigFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("config.json survived the new pairing: %v", err)
+	}
+}
+
+func TestPairResumesAcrossARestart(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	// First run: shows a code, then the process "stops" during the first wait.
+	err := Pair(ctx, r.c, r.show, r.dir, r.sleeper(func(int) error { cancel(); return ctx.Err() }))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("first run = %v", err)
+	}
+	if _, err := os.Stat(r.dir.Path(PendingFile)); err != nil {
+		t.Fatalf("pending pairing not saved: %v", err)
+	}
+	// Second run: the same code, no new POST /pair.
+	sleep := r.sleeper(func(n int) error { _, err := r.srv.Claim(r.lastCode()); return err })
+	if err := Pair(context.Background(), r.c, r.show, r.dir, sleep); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.codes) != 2 || r.codes[0] != r.codes[1] {
+		t.Fatalf("codes = %v, want the same code twice", r.codes)
+	}
+	if _, err := os.Stat(r.dir.Path(PendingFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pending file kept after pairing: %v", err)
+	}
+	if _, ok, _ := LoadPairing(r.dir); !ok {
+		t.Fatal("not paired")
+	}
+}
+
+func TestPairDropsAnExpiredPendingPairing(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	_ = Pair(ctx, r.c, r.show, r.dir, r.sleeper(func(int) error { cancel(); return ctx.Err() }))
+	r.clock.Add(fakeserver.PairCodeTTL) // the saved code is dead now
+	sleep := r.sleeper(func(int) error {
+		if len(r.codes) < 3 {
+			return nil // the saved code is shown, polled and found expired
+		}
+		_, err := r.srv.Claim(r.lastCode())
+		return err
+	})
+	if err := Pair(context.Background(), r.c, r.show, r.dir, sleep); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.codes) != 3 {
+		t.Fatalf("codes = %v", r.codes)
+	}
+	if _, ok, _ := LoadPairing(r.dir); !ok {
+		t.Fatal("not paired")
+	}
+}
+
+func TestPairPendingForAnotherServerIsIgnored(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	if err := r.dir.WriteJSON(PendingFile, pending{"https://other.example.com", "p1", "999999", 5}); err != nil {
+		t.Fatal(err)
+	}
+	sleep := r.sleeper(func(int) error { _, err := r.srv.Claim(r.lastCode()); return err })
+	if err := Pair(context.Background(), r.c, r.show, r.dir, sleep); err != nil {
+		t.Fatal(err)
+	}
+	if r.codes[0] == "999999" {
+		t.Fatal("resumed a pairing for another server")
+	}
+}
+
+func TestPairWrongServerAddressIsPermanent(t *testing.T) {
+	t.Parallel()
+	ts := httptest.NewServer(http.NotFoundHandler())
+	defer ts.Close()
+	d, _ := state.Open(t.TempDir())
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	var sleeps int
+	err := Pair(context.Background(), client.New(ts.URL, key, "", time.Now), func(string) {}, d,
+		func(context.Context, time.Duration) error { sleeps++; return nil })
+	if !errors.Is(err, client.ErrNotFound) || sleeps != 0 {
+		t.Fatalf("err = %v, sleeps = %d; want an immediate not-found error", err, sleeps)
 	}
 }

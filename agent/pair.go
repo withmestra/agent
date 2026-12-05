@@ -25,9 +25,6 @@ var Version = "dev"
 const (
 	firstBackoff = time.Second
 	maxBackoff   = time.Minute
-	minPoll      = time.Second
-	maxPoll      = time.Minute
-	defaultPoll  = 5 * time.Second
 )
 
 // Pairing is what the agent keeps after pairing: where its server is, who it is there, and the server keys it
@@ -44,33 +41,55 @@ func LoadPairing(d *state.Dir) (p Pairing, ok bool, err error) {
 	return p, ok, err
 }
 
-// checkClaim validates a claimed pairing's reply before anything is saved.
-func checkClaim(r protocol.PairResult) error {
-	if !protocol.ValidID(r.DeviceID) {
-		return errors.New("the server sent a device_id that is not a valid id")
+// permanent reports whether an error will not go away by trying again.
+func permanent(err error) bool {
+	var se *client.StatusError
+	if errors.Is(err, client.ErrNotFound) || errors.Is(err, client.ErrBadReply) {
+		return true // not a server speaking this protocol at this address
 	}
-	if len(r.ServerKeys) == 0 || len(r.ServerKeys) > protocol.MaxServerKeys {
-		return fmt.Errorf("the server sent %d server keys, want 1 to %d", len(r.ServerKeys), protocol.MaxServerKeys)
+	return errors.As(err, &se) && !se.Temporary() && se.Status != 401
+}
+
+// PendingFile is the name, in the state directory, of the pairing in progress: the code shown and the id to
+// poll, so a restart resumes the same pairing instead of showing a new code.
+const PendingFile = "pairing-pending.json"
+
+type pending struct {
+	ServerURL string `json:"server_url"`
+	PairID    string `json:"pair_id"`
+	Code      string `json:"code"`
+	PollAfter int    `json:"poll_after_s"`
+}
+
+func (p pending) started() protocol.PairStarted {
+	return protocol.PairStarted{PairID: p.PairID, Code: p.Code, PollAfterS: p.PollAfter}
+}
+
+// loadPending returns the saved pairing in progress for serverURL, if there is a usable one.
+func loadPending(d *state.Dir, serverURL string) (protocol.PairStarted, bool) {
+	var p pending
+	ok, err := d.ReadJSON(PendingFile, &p)
+	if err != nil || !ok || p.ServerURL != serverURL || p.started().Validate() != nil {
+		return protocol.PairStarted{}, false
 	}
-	for _, k := range r.ServerKeys {
-		if _, err := protocol.ParsePublicKey(k); err != nil {
-			return fmt.Errorf("server key: %w", err)
-		}
+	return p.started(), true
+}
+
+// ForgetPending removes the pairing in progress, if any.
+func ForgetPending(d *state.Dir) error {
+	if err := os.Remove(d.Path(PendingFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("agent: %w", err)
 	}
 	return nil
 }
 
-// permanent reports whether an error will not go away by trying again.
-func permanent(err error) bool {
-	var se *client.StatusError
-	return errors.As(err, &se) && !se.Temporary() && se.Status != 401
-}
-
 // Pair pairs the device with the server c talks to. It starts pairing, calls show with the code, and polls
-// until an operator claims it; then it saves pairing.json in d and returns. A code that expires is replaced:
-// show is called again with the new one. Network and server errors are retried with a delay that starts at one
+// until an operator claims it; then it saves pairing.json in d and returns. The pairing in progress is kept in
+// d, so after a restart Pair shows the same code and carries on polling. A code that expires is replaced: show
+// is called again with the new one. Network and server errors are retried with a delay that starts at one
 // second and doubles to one minute, through sleep; Pair returns only when paired, when ctx ends, or on an
-// error that retrying cannot fix. Nothing already stored is changed before a claim succeeds.
+// error that retrying cannot fix. A new pairing never inherits an old config: the stored one is removed just
+// before pairing.json is written.
 func Pair(ctx context.Context, c *client.Client, show func(code string), d *state.Dir, sleep Sleeper) error {
 	host, _ := os.Hostname()
 	req := protocol.PairRequest{
@@ -80,42 +99,54 @@ func Pair(ctx context.Context, c *client.Client, show func(code string), d *stat
 		Hostname:     host,
 	}
 	backoff := firstBackoff
-	wait := func() error {
-		err := sleep(ctx, backoff)
-		backoff = min(backoff*2, maxBackoff)
-		return err
-	}
 	for {
-		started, err := c.Pair(ctx, req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		started, resumed := loadPending(d, c.BaseURL())
+		if !resumed {
+			var err error
+			started, err = c.Pair(ctx, req)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if permanent(err) {
+					return err
+				}
+				err = sleep(ctx, backoff)
+				backoff = min(backoff*2, maxBackoff)
+				if err != nil {
+					return err
+				}
+				continue
 			}
-			if permanent(err) {
+			p := pending{c.BaseURL(), started.PairID, started.Code, started.PollAfterS}
+			if err := d.WriteJSON(PendingFile, p); err != nil {
 				return err
 			}
-			if err := wait(); err != nil {
-				return err
-			}
-			continue
 		}
 		backoff = firstBackoff
 		show(started.Code)
-		interval := defaultPoll
-		if started.PollAfterS > 0 {
-			interval = min(max(time.Duration(started.PollAfterS)*time.Second, minPoll), maxPoll)
-		}
+		interval := time.Duration(started.PollAfterS) * time.Second
 		claimed, err := pollUntilClaimed(ctx, c, started.PairID, interval, sleep, &backoff)
 		if err != nil {
 			return err
 		}
-		if claimed == nil {
-			continue // expired: a new code
+		if claimed == nil { // expired: forget it and get a new code
+			if err := ForgetPending(d); err != nil {
+				return err
+			}
+			continue
 		}
-		if err := checkClaim(*claimed); err != nil {
+		if err := claimed.Validate(); err != nil {
+			return fmt.Errorf("pairing: the server's reply is not valid: %w", err)
+		}
+		if err := os.Remove(d.Path(ConfigFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("pairing: %w", err)
 		}
-		return d.WriteJSON(PairingFile, Pairing{ServerURL: c.BaseURL(), DeviceID: claimed.DeviceID, ServerKeys: claimed.ServerKeys})
+		pr := Pairing{ServerURL: c.BaseURL(), DeviceID: claimed.DeviceID, ServerKeys: claimed.ServerKeys}
+		if err := d.WriteJSON(PairingFile, pr); err != nil {
+			return err
+		}
+		return ForgetPending(d)
 	}
 }
 
@@ -156,7 +187,7 @@ func PairNew(ctx context.Context, serverURL string, show func(code string), d *s
 	if _, ok, err := LoadPairing(d); err != nil {
 		return err
 	} else if ok {
-		return fmt.Errorf("already paired (%s in the state directory); remove it to pair again", PairingFile)
+		return fmt.Errorf("already paired (%s in the state directory); run 'mestra-agent reset' first to pair again", PairingFile)
 	}
 	key, err := devicekey.LoadOrCreate(d)
 	if err != nil {
