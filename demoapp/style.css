@@ -1,0 +1,17 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; }
+body { margin: 0; padding: 1.5rem; background: rgb(20 22 26); color: rgb(232 234 237); }
+header p { color: rgb(154 160 166); }
+#calls { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(26rem, 100%), 1fr)); gap: 1rem; }
+section { background: rgb(29 32 37); border: 1px solid rgb(45 49 57); border-radius: 8px; padding: 1rem; }
+h2 { margin: 0 0 .25rem; font-size: 1.05rem; }
+h2 code { color: rgb(138 180 248); }
+section > p { margin: 0 0 .5rem; color: rgb(154 160 166); font-size: .9rem; }
+.row { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .5rem; }
+button, input, select { font: inherit; padding: .35rem .6rem; border-radius: 6px; border: 1px solid rgb(60 64 72); background: rgb(38 42 49); color: inherit; }
+button { cursor: pointer; }
+button:hover { background: rgb(48 53 61); }
+input { min-width: 0; flex: 1 1 8rem; }
+pre { margin: 0; padding: .5rem; min-height: 1.5rem; max-height: 14rem; overflow: auto; background: rgb(16 18 22); border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-size: .85rem; }
+pre.ok { border-left: 3px solid rgb(129 201 149); }
+pre.fail { border-left: 3px solid rgb(242 139 130); }
+img { max-width: 100%; margin-top: .5rem; border-radius: 6px; }

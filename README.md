@@ -8,6 +8,57 @@ Mestra Agent is the open signage device layer. It runs on a screen's player mach
 
 It is the sibling of [Mestra Panels](https://github.com/withmestra/panels), which drives the display itself.
 
+## Quickstart
+
+You need Go 1.26 or newer to run the fake server, and a Linux machine for the agent. They can be the same
+machine.
+
+1. Start the fake server. It makes its keys on first run and prints them.
+
+   ```sh
+   go run ./cmd/agent-fakeserver --keys /tmp/fake-keys
+   ```
+
+2. On a Linux machine, [install the package](docs/linux-install.md) and point the agent at the fake server
+   (plain `http` is allowed for a server on the same machine). The agent prints a pairing code and shows it
+   on the screen.
+
+   ```sh
+   sudo apt install ./mestra-agent_<version>_<arch>.deb
+   sudo mestra-agent setup --server http://127.0.0.1:8088 --kiosk
+   sudo journalctl -u mestra-agent -f      # the pairing code is printed here too
+   ```
+
+3. Claim the code on the server and give the device an app. The agent picks the config up within a minute
+   (the fake server signs it with its key).
+
+   ```sh
+   curl http://127.0.0.1:8088/admin/pairs
+   curl -d '{"code":"123456"}' http://127.0.0.1:8088/admin/claim        # prints the device id
+   curl -X PUT -d '{"app":{"kind":"url","url":"https://example.com"}}' \
+        http://127.0.0.1:8088/admin/devices/<device id>/config
+   ```
+
+4. Send it a command, for example a screenshot, and read the result:
+
+   ```sh
+   curl -d '{"action":"screenshot"}' http://127.0.0.1:8088/admin/devices/<device id>/commands
+   curl http://127.0.0.1:8088/admin/devices/<device id>/results
+   ```
+
+The [demo app](demoapp/README.md) is a page that calls every device API and shows what comes back. Serve it as
+a URL app or zip it as a bundle app to see the APIs on a real screen.
+
+The fake server keeps nothing between runs except its keys, and its `/admin/` routes have no authentication:
+it is a test tool, not for production.
+
+## Device APIs
+
+Your app talks to the device through a small HTTP API on the loopback interface: device information, the
+clock, a media cache, screenshots, volume, display power, display panel control and a key-value store. The
+agent hands the page its address and a token in the URL fragment. The contract is in
+[docs/device-api.md](docs/device-api.md).
+
 ## Keeping the app on screen
 
 The agent checks the app every 30 seconds and follows three rules. It does not look for causes and does nothing
@@ -26,6 +77,36 @@ Restart counts belong to one app version: showing another app, on purpose, is no
 counting again. The counts and the time of the last reboot are kept in `watchdog.json` in the state
 directory. Restarts made by the server's restart command are not counted; the `restarts_1h` figure in the
 status counts both kinds.
+
+## Updates and keys
+
+Two kinds of key keep a screen under its operator's control, and both are checked on the device.
+
+- **Server keys.** When a device pairs, the server tells it which public keys sign its configuration and
+  commands. The device pins them. A config that is not signed by a pinned key is ignored, so a network
+  between the screen and the server cannot change what the screen shows. A server replaces its keys by signing
+  a config that carries the new set.
+- **Release keys.** An agent can update itself, but only to a build the operator's release key has signed. The
+  public keys are built into the agent when it is made (`update.CompiledKeys`, set with `-ldflags`); an agent
+  built with none never updates itself and says so in its status. Make a key and sign a build with
+  `mestra-agent release keygen` and `mestra-agent release sign`.
+
+A new version is installed next to the running one and the launcher (`mestra-agent-launch`, which is never
+updated) starts it. If the new version does not report itself healthy, or keeps crashing, the launcher goes
+back to the previous version after three starts. A new version that is only offline is not rolled back for it:
+it waits for the network. The wire formats are in [PROTOCOL.md](PROTOCOL.md).
+
+## Platforms
+
+- **Linux** (amd64 and arm64): works now. A `.deb` installs it; see [docs/linux-install.md](docs/linux-install.md).
+  [docs/hardware-checklist.md](docs/hardware-checklist.md) is the manual test run on a real machine.
+- **Windows and Android**: next. The Windows and macOS builds in a release are of the fake server only.
+
+## Relation to Mestra
+
+The agent works with any server that implements [PROTOCOL.md](PROTOCOL.md). [Mestra](https://withmestra.com)
+hosts one, and a CMS can host its own: the protocol is small, and `agent-fakeserver` is a working reference to
+test against.
 
 ## Status
 

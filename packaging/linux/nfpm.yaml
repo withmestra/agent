@@ -1,0 +1,64 @@
+# nfpm configuration for the .deb. scripts/package-deb.sh sets VERSION, ARCH (amd64 or arm64) and BIN_DIR
+# (the directory holding the built mestra-agent and mestra-agent-launch for that architecture).
+name: mestra-agent
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: none
+section: misc
+priority: optional
+maintainer: Mestra <agent@withmestra.com>
+description: |
+  Mestra Agent, the open signage device agent.
+  Runs an app from any content management system full screen in a kiosk
+  browser, gives it device APIs and lets the screen be managed remotely.
+homepage: https://github.com/withmestra/agent
+license: Apache-2.0
+# The units use LoadCredential=, which needs systemd 247 or newer (Debian 12, Ubuntu 22.04, Raspberry Pi OS
+# bookworm and later).
+depends:
+  - systemd (>= 247)
+  - cage
+  - chromium
+  - wireplumber | alsa-utils
+  - wlr-randr
+contents:
+  # The launcher is never updated by the agent; it picks which version to start.
+  - src: ${BIN_DIR}/mestra-agent-launch
+    dst: /opt/mestra-agent/mestra-agent-launch
+    expand: true
+    file_info:
+      mode: 0755
+  # The versioned layout the self-updater works in: versions/<version>/mestra-agent and a current link.
+  - src: ${BIN_DIR}/mestra-agent
+    dst: /opt/mestra-agent/versions/${VERSION}/mestra-agent
+    expand: true
+    file_info:
+      mode: 0755
+  - src: versions/${VERSION}/mestra-agent
+    dst: /opt/mestra-agent/current
+    type: symlink
+    expand: true
+  - src: /opt/mestra-agent/current
+    dst: /usr/bin/mestra-agent
+    type: symlink
+  - src: packaging/linux/mestra-agent.service
+    dst: /lib/systemd/system/mestra-agent.service
+    file_info:
+      mode: 0644
+  - src: packaging/linux/mestra-agent-kiosk.service
+    dst: /lib/systemd/system/mestra-agent-kiosk.service
+    file_info:
+      mode: 0644
+  - dst: /etc/mestra-agent
+    type: dir
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/doc/mestra-agent/copyright
+    file_info:
+      mode: 0644
+scripts:
+  postinstall: packaging/linux/postinstall.sh
+  preremove: packaging/linux/preremove.sh
+  postremove: packaging/linux/postremove.sh
