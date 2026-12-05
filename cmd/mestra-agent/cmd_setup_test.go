@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -108,7 +109,7 @@ func TestSetupReplacesTheFileAndReportsAFailingCommand(t *testing.T) {
 	if !strings.Contains(errb.String(), "systemctl restart mestra-agent.service") {
 		t.Fatalf("stderr %q does not name the failing command", errb.String())
 	}
-	if st, _ := os.Stat(env); st.Mode().Perm() != 0o644 {
+	if st, _ := os.Stat(env); st.Mode().Perm() != 0o600 {
 		t.Fatalf("env file mode = %v", st.Mode().Perm())
 	}
 }
@@ -129,5 +130,30 @@ func TestSetupKeepsTheOtherLines(t *testing.T) {
 	want := "# site proxy\nHTTPS_PROXY=http://proxy.lan:3128\nNO_PROXY=127.0.0.1,localhost\nMESTRA_AGENT_SERVER=https://new.example.com\n"
 	if b, _ := os.ReadFile(env); string(b) != want {
 		t.Fatalf("env file\n got %q\nwant %q", b, want)
+	}
+}
+
+// The env file may hold proxy credentials: setup leaves it readable by root only, even when it replaces a file
+// that was more open.
+func TestSetupWritesTheEnvFileForRootOnly(t *testing.T) {
+	t.Parallel()
+	env := filepath.Join(t.TempDir(), "agent.env")
+	if err := os.WriteFile(env, []byte("HTTPS_PROXY=http://user:secret@proxy.example.com:3128\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var rec recorder
+	var out, errb bytes.Buffer
+	if code := runSetup([]string{"--server", "https://cms.example.com", "--env-file", env}, &out, &errb, rec.run); code != 0 {
+		t.Fatalf("exit %d: %s", code, errb.String())
+	}
+	fi, err := os.Stat(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("env file mode = %v, want 0600", fi.Mode().Perm())
+	}
+	if b, _ := os.ReadFile(env); !strings.Contains(string(b), "secret@proxy") {
+		t.Fatalf("the proxy line was lost: %q", b)
 	}
 }

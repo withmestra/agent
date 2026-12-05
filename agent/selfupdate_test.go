@@ -326,6 +326,30 @@ func TestNewVersionThatRefusesItsHeartbeatRepliesFails(t *testing.T) {
 	}
 }
 
+// A reply refused once, right after the server rotated its keys, does not fail the new build: the config
+// fetch that follows takes the new keys and the next reply is accepted.
+func TestNewVersionSurvivesOneRefusedReplyAfterAKeyRotation(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	r, a := updaterRig(t, f)
+	expectCanceled(t, r.run(a, 2, nil))
+	f.pending.Store(true)
+	_, otherKey, _ := ed25519.GenerateKey(nil)
+	reply := `{"commands":[],"config_etag":""}`
+	r.override.Store(&reply)
+	r.replyKey.Store(&otherKey)
+	b := r.newAgent(func(o *Options) { o.Updater = f })
+	expectCanceled(t, r.run(b, 30, func(n int) {
+		if n == 1 { // the first heartbeat was refused; the rest are signed as usual
+			r.override.Store(nil)
+			r.replyKey.Store(nil)
+		}
+	}))
+	if f.confirms.Load() != 1 {
+		t.Fatalf("%d confirmations, want 1", f.confirms.Load())
+	}
+}
+
 // A server that is unwell (5xx, 429) says nothing against the new build: it stays pending, and confirms once
 // the server answers.
 func TestNewVersionStaysPendingWhileTheServerIsUnwell(t *testing.T) {

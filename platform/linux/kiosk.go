@@ -41,7 +41,12 @@ func ExecRunner(ctx context.Context, name string, args ...string) ([]byte, error
 const (
 	defaultAliveTimeout = 5 * time.Second
 	defaultRetryEvery   = 15 * time.Second
-	waitingMessage      = "Waiting for network"
+	// maxProbeBackoff caps the time between probes of a server that keeps failing or keeps losing the page.
+	maxProbeBackoff = 5 * time.Minute
+	// settledChecks is how many checks in a row must find the page loaded before the probe interval goes back
+	// to RetryEvery.
+	settledChecks  = 4
+	waitingMessage = "Waiting for network"
 	// devToolsRepick is how many checks in a row may find nothing listening on the DevTools port, while the
 	// browser unit is active, before the port is given up (another program may hold it) and a new one is
 	// picked at the next start.
@@ -72,11 +77,13 @@ type KioskConfig struct {
 	// Runner runs systemctl. Default ExecRunner.
 	Runner Runner
 	// Probe checks that the server of a page can be reached; an error means it cannot. Default: an HTTP GET
-	// that counts any answer as reachable.
+	// that needs a 2xx or 3xx answer: a server that answers with error pages is not ready to be shown.
 	Probe func(ctx context.Context, pageURL string) error
 	// Sleep waits between probes. Default: a real wait.
 	Sleep func(ctx context.Context, d time.Duration) error
-	// RetryEvery is the time between probes while the server cannot be reached. Default 15 seconds.
+	// RetryEvery is the time between checks of the browser, and the first time between probes while the server
+	// cannot be reached; the probe interval then doubles, up to five minutes, for as long as the server fails
+	// or the page keeps failing to load after the server answered. Default 15 seconds.
 	RetryEvery time.Duration
 	// FreePort returns a free loopback port for DevTools. Default: asks the system.
 	FreePort func() (int, error)
@@ -211,8 +218,9 @@ func needsNetwork(page string) bool {
 	return true
 }
 
-// probeHTTP asks the page's server for the page. Any answer, even an error status, means the network and the
-// server are there; the browser will show what the server says.
+// probeHTTP asks the page's server for the page and wants a 2xx or 3xx answer. An error page (4xx, 5xx) means
+// the server is not ready: showing the app then would only trade the status page for the browser's view of the
+// error.
 func probeHTTP(ctx context.Context, page string) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -225,11 +233,16 @@ func probeHTTP(ctx context.Context, page string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
-	return resp.Body.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return fmt.Errorf("the server answered %s", resp.Status)
+	}
+	return nil
 }
 
 // Show opens page full screen, replacing what is on screen. It writes the address where the browser unit reads
@@ -317,7 +330,29 @@ func pageOrigin(page string) (string, error) {
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", fmt.Errorf("linux: %q has no http(s) origin", page)
 	}
+	if !plainHost(u.Hostname()) {
+		return "", fmt.Errorf("linux: %q has a host that cannot be named in a browser policy", page)
+	}
 	return u.Scheme + "://" + u.Host, nil
+}
+
+// plainHost reports whether h is only a host name or an address: letters, digits, hyphens and dots, or an
+// IPv6 address. A pattern character such as '*' would turn the policy into an allowance for many origins.
+func plainHost(h string) bool {
+	if h == "" {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return true
+	}
+	for _, r := range h {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '.', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // launchLocked makes the browser unit open page.
@@ -382,13 +417,28 @@ func (k *Kiosk) startWatchLocked(page string) {
 	}
 	go func() {
 		onStatus := false
+		delay := k.cfg.RetryEvery // the time between probes
+		maxDelay := max(maxProbeBackoff, k.cfg.RetryEvery)
+		returned := false // the app was opened again after the status page, and has not settled since
+		settled := 0      // checks in a row that found the app loaded
 		for {
-			if err := k.cfg.Sleep(ctx, k.cfg.RetryEvery); err != nil {
+			wait := k.cfg.RetryEvery
+			if onStatus {
+				wait = delay
+			}
+			if err := k.cfg.Sleep(ctx, wait); err != nil {
 				return
 			}
 			if !onStatus {
 				if !k.navigationFailed(ctx) {
+					if settled++; settled >= settledChecks {
+						delay, returned = k.cfg.RetryEvery, false
+					}
 					continue
+				}
+				settled = 0
+				if returned { // the server answered but the page still failed: slow down
+					delay = min(delay*2, maxDelay)
 				}
 				off := k.cfg.Offline(waitingMessage)
 				if off == "" {
@@ -402,6 +452,7 @@ func (k *Kiosk) startWatchLocked(page string) {
 				continue
 			}
 			if k.cfg.Probe(ctx, page) != nil {
+				delay = min(delay*2, maxDelay)
 				continue
 			}
 			ok, current := relaunch(page, "the app's server can be reached; showing the app")
@@ -409,6 +460,7 @@ func (k *Kiosk) startWatchLocked(page string) {
 				return
 			}
 			onStatus = !ok
+			returned = returned || ok
 		}
 	}()
 }

@@ -75,7 +75,8 @@ func (a *Agent) confirmNew(ctx context.Context, now time.Time) {
 	if a.alive(ctx) { // an error from the check counts as not alive for this sample only
 		a.everAlive = true
 	}
-	if a.fetchedOK && a.everAlive && !a.beatBad {
+	// A refused reply waits for the next one: right after a key rotation it is expected once.
+	if a.fetchedOK && a.everAlive && !a.beatBad && a.replyRefusals == 0 {
 		if err := a.o.Updater.ConfirmHealthy(); err != nil {
 			a.log.Warn("could not record that the new version works", "error", err)
 			return // tried again next time round; the launcher counts starts meanwhile

@@ -61,7 +61,7 @@ claim the device. The server then gives it an app.
 | `/usr/bin/mestra-agent` | A link to `current`, for `setup`, `pair`, `reset` and `release`. |
 | `/lib/systemd/system/mestra-agent.service` | The agent. Runs as root; started by the launcher. |
 | `/lib/systemd/system/mestra-agent-kiosk.service` | Chromium full screen in `cage`, as the `mestra-kiosk` user. The agent starts and restarts it; it is not enabled at boot. |
-| `/etc/mestra-agent/agent.env` | `MESTRA_AGENT_SERVER=...`, written by `setup`, and a proxy if you add one. Both units read it. |
+| `/etc/mestra-agent/agent.env` | `MESTRA_AGENT_SERVER=...`, written by `setup`, and a proxy if you add one. Mode 0600, owned by root; systemd reads it for both units, so the browser's user never needs to. |
 | `/etc/chromium/policies/managed/mestra-agent.json` | Written by the agent while the screen shows a URL app: lets that app's origin call the device API (see below). Removed for a bundle app. |
 | `/var/lib/mestra-agent/` | The agent's state: device key, pairing, config, apps, cache, store. Readable by root only. |
 | `/var/lib/mestra-agent-kiosk/` | The kiosk browser's profile, owned by `mestra-kiosk`. |
@@ -77,7 +77,7 @@ machine that has updated itself past the package keeps the newer build.
 
 ## Proxies
 
-Put the standard variables in `/etc/mestra-agent/agent.env`; both the agent and the kiosk browser read them:
+Put the standard variables in `/etc/mestra-agent/agent.env`; both the agent and the kiosk browser get them from it (systemd reads the file as root, and `setup` keeps it readable by root only, since a proxy line may carry a password):
 
 ```sh
 HTTPS_PROXY=http://proxy.example.com:3128

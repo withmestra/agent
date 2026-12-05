@@ -110,7 +110,7 @@ func writeEnvFile(path, server string) error {
 	defer os.Remove(tmp.Name())
 	_, err = io.WriteString(tmp, strings.Join(lines, "\n")+"\n")
 	if err == nil {
-		err = tmp.Chmod(0o644)
+		err = tmp.Chmod(0o600) // it may hold proxy credentials; systemd reads it as root, for both units
 	}
 	if err == nil {
 		err = tmp.Sync()

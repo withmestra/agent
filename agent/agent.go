@@ -194,8 +194,12 @@ type Agent struct {
 	fetchedOK  bool // the config was fetched from the server in this run
 	fetchBad   bool // the last config fetch failed for a reason other than the network
 	beatBad    bool // the last heartbeat failed for a reason other than the network (refused, or its reply was)
-	confirmed  bool
-	everAlive  bool // the kiosk was alive at some check in this run (see confirmNew)
+	// replyRefusals counts heartbeat replies refused in a row. One refusal is expected right after the server
+	// rotates its keys (the reply is signed with keys the device has not taken yet, and the config fetch that
+	// follows takes them), so only a second one in a row makes beatBad.
+	replyRefusals int
+	confirmed     bool
+	everAlive     bool // the kiosk was alive at some check in this run (see confirmNew)
 
 	// Shared with other goroutines (status readers, the watchdog).
 	mu       sync.Mutex
@@ -530,16 +534,20 @@ func (a *Agent) beat(ctx context.Context) {
 		// erased. A config fetch is signed on its own, and it is how a device that has just taken new server
 		// keys lets the server know, so the server starts signing replies with them.
 		a.setErr("server", err)
-		a.beatBad = true
+		a.replyRefusals++
+		a.beatBad = a.replyRefusals >= 2
 		a.syncConfig(ctx)
 	case errors.Is(err, client.ErrUnknownDevice):
+		a.replyRefusals = 0
 		a.markUnknown()
 		a.syncConfig(ctx) // a signed removal, if there is one, is found here
 	case err != nil:
+		a.replyRefusals = 0
 		a.log.Warn("heartbeat failed", "error", err)
 		a.beatBad = !networkError(err)
 	default:
 		a.clearErr("server")
+		a.replyRefusals = 0
 		a.beatBad = false
 		a.beats++
 		a.handleCommands(ctx, reply)

@@ -12,9 +12,12 @@ import (
 	"image/png"
 	"math/rand/v2"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -682,5 +685,140 @@ func TestKioskUnitNeverAllowsOtherOriginsIntoDevTools(t *testing.T) {
 	t.Parallel()
 	if strings.Contains(KioskUnit(DefaultUnitConfig()), "remote-allow-origins") {
 		t.Fatal("the kiosk unit lets web pages connect to DevTools")
+	}
+}
+
+// A server whose probe answers while the browser still cannot load the page must not flip the screen between
+// the app and the status page every RetryEvery: each return to the app doubles the time spent on the status
+// page, up to the cap.
+func TestAFlappingPageBacksOffBetweenProbes(t *testing.T) {
+	t.Parallel()
+	d := newState(t)
+	dt := newFakeDevTools(t)
+	failed := "chrome-error://chromewebdata/"
+	dt.HRef.Store(&failed) // the page never loads, whatever the probe says
+	var p probeScript
+	p.up.Store(true)
+	const base = 15 * time.Second
+	var mu sync.Mutex
+	var waits []time.Duration
+	reached := make(chan struct{})
+	const rounds = 24
+	sleep := func(ctx context.Context, d time.Duration) error {
+		mu.Lock()
+		waits = append(waits, d)
+		n := len(waits)
+		mu.Unlock()
+		if n == rounds {
+			close(reached)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return ctx.Err()
+	}
+	k, _ := kioskWith(t, KioskConfig{State: d, Offline: offlineURL, Probe: p.probe, Sleep: sleep, RetryEvery: base,
+		FreePort: func() (int, error) { return dt.port, nil }})
+	if err := k.Show(t.Context(), "https://app.example.com/screen#x"); err != nil {
+		t.Fatal(err)
+	}
+	<-reached
+	if err := k.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// The browser is checked every base; the status page is probed after base, 2*base, 4*base, ... up to 5 min.
+	var onStatus []time.Duration
+	for _, w := range waits {
+		if w != base {
+			onStatus = append(onStatus, w)
+		}
+	}
+	if len(onStatus) < 4 {
+		t.Fatalf("waits %v: no backoff", waits)
+	}
+	for i := 1; i < len(onStatus); i++ {
+		if want := min(onStatus[i-1]*2, maxProbeBackoff); onStatus[i] != want {
+			t.Fatalf("wait %d on the status page was %v, want %v (all %v)", i, onStatus[i], want, waits)
+		}
+	}
+	if last := onStatus[len(onStatus)-1]; last != maxProbeBackoff {
+		t.Fatalf("the backoff stopped at %v, want the cap %v (all %v)", last, maxProbeBackoff, waits)
+	}
+}
+
+// The probe wants a 2xx or 3xx answer: a server that answers with error pages is not ready to be shown.
+func TestProbeNeedsAGoodAnswer(t *testing.T) {
+	t.Parallel()
+	for status, want := range map[int]bool{200: true, 204: true, 302: true, 404: false, 500: false, 503: false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if status == 302 {
+				w.Header().Set("Location", "/elsewhere")
+			}
+			w.WriteHeader(status)
+		}))
+		err := probeHTTP(t.Context(), srv.URL+"/screen#frag")
+		srv.Close()
+		if (err == nil) != want {
+			t.Errorf("status %d: probe error = %v, reachable want %v", status, err, want)
+		}
+	}
+}
+
+func TestProbeBacksOffWhileTheServerFails(t *testing.T) {
+	t.Parallel()
+	d := newState(t)
+	dt := newFakeDevTools(t)
+	failed := "chrome-error://chromewebdata/"
+	dt.HRef.Store(&failed)
+	var p probeScript // down: every probe fails
+	const base = 10 * time.Second
+	var mu sync.Mutex
+	var waits []time.Duration
+	reached := make(chan struct{})
+	sleep := func(ctx context.Context, d time.Duration) error {
+		mu.Lock()
+		waits = append(waits, d)
+		n := len(waits)
+		mu.Unlock()
+		if n == 8 {
+			close(reached)
+			<-ctx.Done()
+		}
+		return ctx.Err()
+	}
+	k, _ := kioskWith(t, KioskConfig{State: d, Offline: offlineURL, Probe: p.probe, Sleep: sleep, RetryEvery: base,
+		FreePort: func() (int, error) { return dt.port, nil }})
+	if err := k.Show(t.Context(), "https://app.example.com/screen#x"); err != nil {
+		t.Fatal(err)
+	}
+	<-reached
+	k.Stop(t.Context())
+	mu.Lock()
+	defer mu.Unlock()
+	want := []time.Duration{base, base, 2 * base, 4 * base, 8 * base, 16 * base, maxProbeBackoff, maxProbeBackoff}
+	if !slices.Equal(waits, want) {
+		t.Fatalf("waits %v, want %v", waits, want)
+	}
+}
+
+func TestPolicyRefusesHostsThatAreNotPlainNames(t *testing.T) {
+	t.Parallel()
+	for page, ok := range map[string]bool{
+		"https://app.example.com/x":      true,
+		"https://app.example.com:8443/x": true,
+		"http://10.1.2.3/x":              true,
+		"http://[fd00::1]:8080/x":        true,
+		"https://*.example.com/x":        false,
+		"https://*/x":                    false,
+		"https://app.*.com/x":            false,
+		"https://exa mple.com/x":         false,
+		"https://a,b.example.com/x":      false,
+		"https://a%2Ab.example.com/x":    false,
+	} {
+		_, err := pageOrigin(page)
+		if (err == nil) != ok {
+			t.Errorf("pageOrigin(%q) error = %v, ok want %v", page, err, ok)
+		}
 	}
 }
