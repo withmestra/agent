@@ -475,6 +475,10 @@ func (k *Kiosk) ResetProfile(ctx context.Context) error {
 	if err := k.systemctl(ctx, "stop"); err != nil {
 		return err
 	}
+	// The policy names the previous operator's app; it goes with the profile.
+	if err := k.writePolicy(""); err != nil {
+		return fmt.Errorf("linux: remove the browser policy: %w", err)
+	}
 	es, err := os.ReadDir(k.cfg.ProfileDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

@@ -37,7 +37,7 @@ func linuxResetSystem() resetSystem {
 		},
 		startAgent: func() error { return execRunner("systemctl", "start", linux.AgentUnitName) },
 		resetProfile: func(d *state.Dir) error {
-			return linux.NewKiosk(linux.KioskConfig{State: d}).ResetProfile(context.Background())
+			return linux.NewKiosk(linux.KioskConfig{State: d, PolicyFile: linux.DefaultPolicyFile}).ResetProfile(context.Background())
 		},
 	}
 }

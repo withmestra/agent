@@ -633,7 +633,7 @@ func TestDevToolsPortIsKeptWhileSomethingAnswers(t *testing.T) {
 func TestPolicyFileFollowsTheApp(t *testing.T) {
 	t.Parallel()
 	policy := filepath.Join(t.TempDir(), "policies", "managed", "mestra-agent.json")
-	k, _ := kioskWith(t, KioskConfig{PolicyFile: policy, FreePort: func() (int, error) { return 1, nil }})
+	k, _ := kioskWith(t, KioskConfig{PolicyFile: policy, ProfileDir: t.TempDir(), FreePort: func() (int, error) { return 1, nil }})
 	if err := k.Show(t.Context(), "https://cms.example.com:8443/screen?x=1#mestra-agent=abc"); err != nil {
 		t.Fatal(err)
 	}
@@ -660,6 +660,16 @@ func TestPolicyFileFollowsTheApp(t *testing.T) {
 	}
 	if _, err := os.Stat(policy); !os.IsNotExist(err) {
 		t.Fatalf("policy kept for a bundle app: %v", err)
+	}
+	// A reset removes it too: it names the previous operator's app.
+	if err := k.Show(t.Context(), "https://cms.example.com/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.ResetProfile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(policy); !os.IsNotExist(err) {
+		t.Fatalf("policy kept after a reset: %v", err)
 	}
 	// Without a policy file configured, nothing is written.
 	k2, _ := kioskWith(t, KioskConfig{FreePort: func() (int, error) { return 1, nil }})
