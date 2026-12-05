@@ -9,16 +9,19 @@ import (
 	"io"
 	"os"
 	"os/signal"
+
+	"withmestra.com/agent/agent"
 )
 
 // version is set at build time with -X main.version=...
 var version = "dev"
 
-const usage = "usage: mestra-agent <command>\n\ncommands:\n  version   print the version\n"
+const usage = "usage: mestra-agent <command>\n\ncommands:\n  pair      pair this device with a server (--server URL, --state DIR)\n  version   print the version\n"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	agent.Version = version
 	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -32,6 +35,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "version":
 		fmt.Fprintf(stdout, "mestra-agent %s\n", version)
 		return 0
+	case "pair":
+		return runPair(ctx, args[1:], stdout, stderr, agent.RealSleep)
 	default:
 		fmt.Fprintf(stderr, "mestra-agent: unknown command %q\n%s", args[0], usage)
 		return 2
