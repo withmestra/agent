@@ -83,8 +83,9 @@ status counts both kinds.
 Two kinds of key keep a screen under its operator's control, and both are checked on the device.
 
 - **Server keys.** When a device pairs, the server tells it which public keys sign its configuration and
-  commands. The device pins them. A config that is not signed by a pinned key is ignored, so a network
-  between the screen and the server cannot change what the screen shows. A server replaces its keys by signing
+  commands. The device pins them. A config or a heartbeat reply (which carries the commands) that is not signed
+  by a pinned key is ignored, and a heartbeat reply must name the device and the request it answers, so a
+  network between the screen and the server cannot change what the screen shows or make it run a command. A server replaces its keys by signing
   a config that carries the new set.
 - **Release keys.** An agent can update itself, but only to a build the operator's release key has signed. The
   public keys (a comma separated list) are built into the agent when it is made (`update.CompiledKeys`, set with `-ldflags`); an agent

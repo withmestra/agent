@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -220,11 +221,17 @@ type loopRig struct {
 
 	waitInstall bool // a sleep waits for a running install, as a woken sleep would
 
-	configStatus atomic.Int32 // when set, GET /config is answered with this status
-	down         atomic.Bool  // every request is answered 503
-	unknown      atomic.Bool  // every request is answered 401 unknown_device
-	failResults  atomic.Bool  // posting a command result is answered 503
-	override     atomic.Pointer[string]
+	configStatus atomic.Int32           // when set, GET /config is answered with this status
+	down         atomic.Bool            // every request is answered 503
+	unknown      atomic.Bool            // every request is answered 401 unknown_device
+	failResults  atomic.Bool            // posting a command result is answered 503
+	override     atomic.Pointer[string] // the heartbeat reply's commands and config_etag, sealed by the rig
+	serverKey    ed25519.PrivateKey
+	// How the rig seals an override, to forge one: another key, another device id, another request's ts.
+	replyKey     atomic.Pointer[ed25519.PrivateKey]
+	replyDevice  atomic.Pointer[string]
+	replyTSShift atomic.Int64
+	beatStatus   atomic.Int32 // when set, POST /heartbeat is answered with this status and an error code for it
 	beats        atomic.Int32
 	posts        atomic.Int32
 	bodies       sync.Map // command id -> result body
@@ -233,7 +240,8 @@ type loopRig struct {
 func newLoopRig(t *testing.T) *loopRig {
 	t.Helper()
 	r := &loopRig{t: t, waitInstall: true, clock: &fakeClock{t: epoch}, kiosk: &fakeKiosk{}, host: newBundleHost(t)}
-	r.srv = fakeserver.New(fakeserver.Options{Now: r.clock.Now})
+	_, r.serverKey, _ = ed25519.GenerateKey(nil)
+	r.srv = fakeserver.New(fakeserver.Options{Now: r.clock.Now, ServerKey: r.serverKey})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch {
 		case r.down.Load():
@@ -252,9 +260,34 @@ func newLoopRig(t *testing.T) *loopRig {
 		switch {
 		case req.URL.Path == protocol.BasePath+"/heartbeat":
 			r.beats.Add(1)
-			if o := r.override.Load(); o != nil {
+			if st := r.beatStatus.Load(); st != 0 {
+				code := map[int32]string{400: "bad_request", 401: "signature"}[st]
 				w.Header().Set("Content-Type", "application/json")
-				io.WriteString(w, *o)
+				w.WriteHeader(int(st))
+				fmt.Fprintf(w, `{"error":%q}`, code)
+				return
+			}
+			if o := r.override.Load(); o != nil {
+				var reply protocol.HeartbeatReply
+				if err := json.Unmarshal([]byte(*o), &reply); err != nil {
+					t.Errorf("override: %v", err)
+				}
+				reply.DeviceID = r.id
+				if d := r.replyDevice.Load(); d != nil {
+					reply.DeviceID = *d
+				}
+				reply.TS, _ = protocol.HeaderTS(req.Header.Get("Agent-Signature"))
+				reply.TS += r.replyTSShift.Load()
+				key := r.serverKey
+				if k := r.replyKey.Load(); k != nil {
+					key = *k
+				}
+				env, err := protocol.SealCommands(key, reply)
+				if err != nil {
+					t.Errorf("seal: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(env)
 				return
 			}
 		case strings.HasSuffix(req.URL.Path, "/result"):
@@ -1307,4 +1340,60 @@ func TestFinishedInstallWakesTheSleep(t *testing.T) {
 	}
 	cancel()
 	expectCanceled(t, <-done)
+}
+
+// A heartbeat reply is acted on only when a pinned server key signed it for this device and this heartbeat. A
+// reply forged on the path (a TLS-intercepting proxy, say), meant for another device, or captured from an earlier
+// heartbeat is ignored: no command runs, its config_etag is not followed, nothing is erased, and the status says
+// why.
+func TestHeartbeatRepliesNotSignedForThisRequestAreIgnored(t *testing.T) {
+	t.Parallel()
+	_, otherKey, _ := ed25519.GenerateKey(nil)
+	other := "dev-someone-else"
+	for name, forge := range map[string]func(r *loopRig){
+		"forged":       func(r *loopRig) { r.replyKey.Store(&otherKey) },
+		"wrong device": func(r *loopRig) { r.replyDevice.Store(&other) },
+		"replayed":     func(r *loopRig) { r.replyTSShift.Store(-60) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newLoopRig(t)
+			r.set(protocol.App{Kind: protocol.AppNone}, protocol.Settings{HeartbeatS: 30})
+			expectCanceled(t, r.run(r.newAgent(), 1, nil)) // a config is stored
+			cfgBefore, _ := os.ReadFile(r.dir.Path(ConfigFile))
+			pairBefore, _ := os.ReadFile(r.dir.Path(PairingFile))
+
+			reply := `{"commands":[{"id":"evil-1","action":"reboot"}],"config_etag":"\"evil\""}`
+			r.override.Store(&reply)
+			forge(r)
+			a := r.newAgent()
+			expectCanceled(t, r.run(a, 3, nil))
+			if r.dev.Rebooted != 0 {
+				t.Fatal("a command from a refused reply ran")
+			}
+			if _, ok := r.bodies.Load("evil-1"); ok {
+				t.Fatal("a result was posted for a refused reply's command")
+			}
+			if !strings.Contains(a.LastError(), "heartbeat reply refused") {
+				t.Fatalf("last_error = %q", a.LastError())
+			}
+			cfgAfter, _ := os.ReadFile(r.dir.Path(ConfigFile))
+			pairAfter, _ := os.ReadFile(r.dir.Path(PairingFile))
+			if string(cfgAfter) != string(cfgBefore) || string(pairAfter) != string(pairBefore) {
+				t.Fatal("a refused reply changed the stored config or pairing")
+			}
+
+			// A properly signed reply is acted on again, and the complaint goes away.
+			r.replyKey.Store(nil)
+			r.replyDevice.Store(nil)
+			r.replyTSShift.Store(0)
+			expectCanceled(t, r.run(a, 1, nil))
+			if r.dev.Rebooted != 1 {
+				t.Fatalf("rebooted %d times after a good reply", r.dev.Rebooted)
+			}
+			if strings.Contains(a.LastError(), "heartbeat reply") {
+				t.Fatalf("last_error = %q", a.LastError())
+			}
+		})
+	}
 }

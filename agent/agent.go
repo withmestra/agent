@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -186,6 +187,7 @@ type Agent struct {
 	updateNow  bool // a command asked for a check
 	fetchedOK  bool // the config was fetched from the server in this run
 	fetchBad   bool // the last config fetch failed for a reason other than the network
+	beatBad    bool // the last heartbeat failed for a reason other than the network (refused, or its reply was)
 	confirmed  bool
 	everAlive  bool // the kiosk was alive at some check in this run (see confirmNew)
 
@@ -510,15 +512,30 @@ func (a *Agent) beat(ctx context.Context) {
 	alive := a.alive(ctx)
 	st := a.status(ctx, alive)
 
-	reply, err := a.o.Client.Heartbeat(ctx, st)
+	signed, err := a.o.Client.Heartbeat(ctx, st)
+	var reply protocol.HeartbeatReply
+	refused := false
+	if err == nil {
+		reply, err = a.openReply(signed)
+		refused = err != nil
+	}
 	switch {
+	case refused:
+		// Not signed by a pinned key, or not an answer to this heartbeat: nothing in it is used, and nothing is
+		// erased. A config fetch is signed on its own, and it is how a device that has just taken new server
+		// keys lets the server know, so the server starts signing replies with them.
+		a.setErr("server", err)
+		a.beatBad = true
+		a.syncConfig(ctx)
 	case errors.Is(err, client.ErrUnknownDevice):
 		a.markUnknown()
 		a.syncConfig(ctx) // a signed removal, if there is one, is found here
 	case err != nil:
 		a.log.Warn("heartbeat failed", "error", err)
+		a.beatBad = !networkError(err)
 	default:
 		a.clearErr("server")
+		a.beatBad = false
 		a.beats++
 		a.handleCommands(ctx, reply)
 		// A build waiting to confirm itself needs one successful config fetch in this run even when the
@@ -538,6 +555,27 @@ func (a *Agent) beat(ctx context.Context) {
 		a.wait = max(a.wait, unknownDeviceBackoff)
 	}
 	a.nextBeat = now.Add(a.wait)
+}
+
+// openReply verifies a heartbeat reply against the pinned server keys and checks it names this device and the
+// timestamp the heartbeat was signed with.
+func (a *Agent) openReply(signed client.HeartbeatReply) (protocol.HeartbeatReply, error) {
+	p, ok, err := LoadPairing(a.o.State)
+	if err == nil && !ok {
+		err = ErrNotPaired
+	}
+	var keys []ed25519.PublicKey
+	if err == nil {
+		keys, err = parseKeys(p.ServerKeys)
+	}
+	var reply protocol.HeartbeatReply
+	if err == nil {
+		reply, err = protocol.OpenCommands(signed.Envelope, keys, p.DeviceID, signed.TS)
+	}
+	if err != nil {
+		return protocol.HeartbeatReply{}, fmt.Errorf("heartbeat reply refused: %w", err)
+	}
+	return reply, nil
 }
 
 func (a *Agent) markUnknown() {

@@ -176,11 +176,15 @@ type UpdateStatus struct {
 	Version string `json:"version,omitempty"`
 }
 
-// HeartbeatReply is the 200 reply to POST /heartbeat. The agent refetches the config when ConfigETag differs
-// from the ETag of the one it holds.
+// HeartbeatReply is the payload of the envelope the server answers POST /heartbeat with (see SealCommands). It
+// names the device and the ts of the heartbeat request it answers, so it cannot be replayed to another device or
+// as the answer to another heartbeat. The agent refetches the config when ConfigETag differs from the ETag of the
+// one it holds.
 type HeartbeatReply struct {
-	Commands   []Command `json:"commands"`
+	DeviceID   string    `json:"device_id"`
+	TS         int64     `json:"ts"`
 	ConfigETag string    `json:"config_etag"`
+	Commands   []Command `json:"commands"`
 }
 
 // Command is one instruction for the device. Args is the action's argument object, if it has any.

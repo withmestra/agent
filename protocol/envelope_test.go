@@ -155,6 +155,65 @@ func TestEnvelopePurposesAreSeparate(t *testing.T) {
 	if err := OpenRelease(rel, spub, &r); err != nil || r.Version != "0.1.1" {
 		t.Errorf("release: %v", err)
 	}
+	cmds, err := SealCommands(skey, HeartbeatReply{DeviceID: "dev_01", TS: 5, Commands: []Command{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := OpenConfig(cmds, spub, &c); !errors.Is(err, ErrBadSignature) {
+		t.Errorf("heartbeat reply opened as a config: %v", err)
+	}
+	if err := OpenRelease(cmds, spub, &r); !errors.Is(err, ErrBadSignature) {
+		t.Errorf("heartbeat reply opened as a release: %v", err)
+	}
+	for name, env := range map[string]Envelope{"config": cfg, "release": rel} {
+		if _, err := OpenCommands(env, spub, "dev_01", 5); !errors.Is(err, ErrBadSignature) {
+			t.Errorf("%s opened as a heartbeat reply: %v", name, err)
+		}
+	}
+	if _, err := OpenRemoval(cmds, spub); !errors.Is(err, ErrBadSignature) {
+		t.Errorf("heartbeat reply opened as a removal: %v", err)
+	}
+}
+
+func TestOpenCommands(t *testing.T) {
+	t.Parallel()
+	v := loadVectors(t)
+	key := v.key(t, "server")
+	pub := []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}
+	in := HeartbeatReply{DeviceID: "dev_01", TS: 1780000000, ConfigETag: `"e7"`,
+		Commands: []Command{{ID: "c1", Action: ActionVolume, Args: json.RawMessage(`{"level":30}`)}}}
+	env, err := SealCommands(key, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := OpenCommands(env, pub, "dev_01", 1780000000)
+	if err != nil || got.ConfigETag != `"e7"` || len(got.Commands) != 1 || got.Commands[0].ID != "c1" {
+		t.Fatalf("round trip: %+v %v", got, err)
+	}
+
+	forged, _ := SealCommands(v.key(t, "release"), in) // a key the device does not pin
+	named := forged
+	named.KeyID = env.KeyID // and one that claims to be the pinned key
+	for _, c := range []struct {
+		name string
+		env  Envelope
+		id   string
+		ts   int64
+		want error
+	}{
+		{"forged by an unpinned key", forged, "dev_01", 1780000000, ErrUnknownKey},
+		{"forged, naming the pinned key", named, "dev_01", 1780000000, ErrBadSignature},
+		{"for another device", env, "dev_02", 1780000000, ErrNotThisRequest},
+		{"replayed to another heartbeat", env, "dev_01", 1780000060, ErrNotThisRequest},
+	} {
+		got, err := OpenCommands(c.env, pub, c.id, c.ts)
+		if !errors.Is(err, c.want) {
+			t.Errorf("%s: err %v, want %v", c.name, err, c.want)
+		}
+		if got.Commands != nil || got.ConfigETag != "" {
+			t.Errorf("%s: returned a reply despite the failure", c.name)
+		}
+	}
 }
 
 func TestRemoval(t *testing.T) {

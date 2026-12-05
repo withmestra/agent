@@ -68,13 +68,14 @@ func (a *Agent) selfUpdate(ctx context.Context) {
 // is on screen. A build that is only offline is not failing: it stays pending and keeps running until the
 // network returns. The browser only has to have been up once in this run: a slow cold start is not a failure,
 // and a later death is the watchdog's business. Past healthWindow the build has failed when the browser never
-// came up, or when the config fetch fails for a reason other than the network or the server's health (a
-// refused config, a 4xx); the launcher then counts the start.
+// came up, or when the last config fetch or heartbeat failed for a reason that is not the network, TLS or the
+// server's health (5xx, 408, 429): a refused config or heartbeat reply, or a 4xx such as a 401 signature or
+// a 400; the launcher then counts the start.
 func (a *Agent) confirmNew(ctx context.Context, now time.Time) {
 	if a.alive(ctx) { // an error from the check counts as not alive for this sample only
 		a.everAlive = true
 	}
-	if a.fetchedOK && a.everAlive {
+	if a.fetchedOK && a.everAlive && !a.beatBad {
 		if err := a.o.Updater.ConfirmHealthy(); err != nil {
 			a.log.Warn("could not record that the new version works", "error", err)
 			return // tried again next time round; the launcher counts starts meanwhile
@@ -83,8 +84,9 @@ func (a *Agent) confirmNew(ctx context.Context, now time.Time) {
 		a.log.Info("the new version works", "version", Version)
 		return
 	}
-	if (!a.everAlive || a.fetchBad) && !now.Before(a.started.Add(healthWindow)) {
-		a.log.Error("the new version did not come up", "version", Version, "kiosk_ever_alive", a.everAlive, "config_fetch_failing", a.fetchBad)
+	if (!a.everAlive || a.fetchBad || a.beatBad) && !now.Before(a.started.Add(healthWindow)) {
+		a.log.Error("the new version did not come up", "version", Version, "kiosk_ever_alive", a.everAlive,
+			"config_fetch_failing", a.fetchBad, "heartbeat_failing", a.beatBad)
 		a.fatal = ErrUnhealthy
 	}
 }

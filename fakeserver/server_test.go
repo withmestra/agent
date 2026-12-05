@@ -173,12 +173,25 @@ func (c *client) config() (protocol.Config, *httptest.ResponseRecorder) {
 	return cfg, rec
 }
 
+// heartbeat posts a heartbeat and opens the signed reply with the server's current keys.
 func (c *client) heartbeat() protocol.HeartbeatReply {
 	c.t.Helper()
+	r, err := c.heartbeatWith(c.e.srv.ServerPublicKeys()...)
+	if err != nil {
+		c.t.Fatalf("heartbeat reply: %v", err)
+	}
+	return r
+}
+
+// heartbeatWith posts a heartbeat and opens the reply with keys, checking it names this device and the
+// request's timestamp.
+func (c *client) heartbeatWith(keys ...ed25519.PublicKey) (protocol.HeartbeatReply, error) {
+	c.t.Helper()
+	ts := c.e.clk.Now().Unix() + c.offset
 	rec := c.do("POST", "/heartbeat", jsonBody(c.t, protocol.Heartbeat{Status: protocol.Status{AgentVersion: "0.1.0",
 		App: protocol.AppStatus{Kind: "none"}, Update: protocol.UpdateStatus{State: "idle"}}}))
 	wantStatus(c.t, rec, 200)
-	return decode[protocol.HeartbeatReply](c.t, rec)
+	return protocol.OpenCommands(decode[protocol.Envelope](c.t, rec), keys, c.id, ts)
 }
 
 func TestPairingHappyPath(t *testing.T) {
@@ -607,9 +620,19 @@ func TestKeyRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	etag := rec.Header().Get("ETag")
+	// Until the device shows it stored the rotation, heartbeat replies are signed with a key it pins.
+	if _, err := c.heartbeatWith(old...); err != nil {
+		t.Fatalf("heartbeat reply during the rotation: %v", err)
+	}
 
 	// Showing the ETag proves the device stored it: the server then signs with the new first key.
 	wantStatus(t, c.fetch(etag), 304)
+	if _, err := c.heartbeatWith(pubOf(k1)); err != nil {
+		t.Fatalf("heartbeat reply after the rotation: %v", err)
+	}
+	if _, err := c.heartbeatWith(old...); err == nil {
+		t.Fatal("heartbeat reply still signed with the old key")
+	}
 	if _, err := e.srv.SetConfig(devID, protocol.App{Kind: protocol.AppNone}, protocol.Settings{}); err != nil {
 		t.Fatal(err)
 	}
@@ -951,4 +974,27 @@ func TestRemoveAnswersConfigWithSignedRemoval(t *testing.T) {
 	}
 	// The device is still known, so its other requests verify.
 	wantStatus(t, c.do("GET", "/release?platform=linux-amd64", nil), 204)
+}
+
+// A server must not reuse a device id, and right after the claim GET /config answers 200 with an app of kind
+// none, so a newly paired device always has a config to start from.
+func TestDeviceIDsAreFreshAndAClaimedDeviceHasAConfig(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	seen := map[string]bool{}
+	for range 20 {
+		c := e.newClient(t)
+		id := c.pair()
+		if seen[id] {
+			t.Fatalf("device id %q issued twice", id)
+		}
+		seen[id] = true
+		cfg, rec := c.config()
+		if cfg.DeviceID != id || cfg.App.Kind != protocol.AppNone || rec.Header().Get("ETag") == "" {
+			t.Fatalf("first config %+v etag %q", cfg, rec.Header().Get("ETag"))
+		}
+		if err := e.srv.Remove(id); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

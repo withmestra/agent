@@ -38,7 +38,7 @@ type vectorRequest struct {
 type vectorEnvelope struct {
 	Name        string    `json:"name"`
 	Signer      string    `json:"signer"`
-	Purpose     string    `json:"purpose"` // config (also removals) or release
+	Purpose     string    `json:"purpose"` // config (also removals), release or commands (heartbeat replies)
 	PayloadJSON string    `json:"payload_json"`
 	Envelope    *Envelope `json:"envelope,omitempty"`
 	// MessageHex is the exact byte string the signer signs, as hex.
@@ -60,8 +60,11 @@ var (
 )
 
 func purposePrefix(p string) string {
-	if p == "release" {
+	switch p {
+	case "release":
 		return releasePrefix
+	case "commands":
+		return commandsPrefix
 	}
 	return configPrefix
 }

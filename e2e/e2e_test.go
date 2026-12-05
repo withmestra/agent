@@ -425,6 +425,7 @@ func TestJourney(t *testing.T) {
 	}
 	var api, token string
 	var shotID string
+	var newKeys []string
 	drv.steps = []func(context.Context) bool{
 		// The first beat found no config. The operator sets the bundle app.
 		func(context.Context) bool {
@@ -472,6 +473,34 @@ func TestJourney(t *testing.T) {
 			}
 			if got := adm.do("GET", "/admin/uploads/"+shotID, nil); !bytes.Equal(got, r.ops.Screen) {
 				t.Errorf("uploaded screenshot %q, want %q", got, r.ops.Screen)
+			}
+			return true
+		},
+		// The server replaces its keys. The config that carries the new ones is signed by the old key; the
+		// device pins the new ones, refuses the next heartbeat reply (still signed by the old key, since the
+		// server does not yet know the device stored the rotation), fetches the config, which tells the server,
+		// and from then on takes replies signed by the new key. A command sent after the rotation gets through.
+		func(context.Context) bool {
+			var rot struct {
+				ServerKeys []string `json:"server_keys"`
+			}
+			if err := json.Unmarshal(adm.do("POST", "/admin/rotate", map[string]int{"count": 1}), &rot); err != nil {
+				t.Fatal(err)
+			}
+			newKeys = rot.ServerKeys
+			adm.do("POST", "/admin/devices/"+id+"/commands", protocol.Command{Action: protocol.ActionVolume, Args: json.RawMessage(`{"level":30}`)})
+			return true
+		},
+		until(func() bool { return len(adm.results(id)) > 1 }),
+		func(context.Context) bool {
+			if rs := adm.results(id); !rs[1].OK {
+				t.Errorf("volume result after the rotation %+v", rs[1])
+			}
+			if p, _, _ := agent.LoadPairing(d); len(p.ServerKeys) != 1 || p.ServerKeys[0] != newKeys[0] {
+				t.Errorf("pinned keys after the rotation %v, want %v", p.ServerKeys, newKeys)
+			}
+			if r.ops.VolumeNow != 30 {
+				t.Errorf("volume %d after the command", r.ops.VolumeNow)
 			}
 			return true
 		},

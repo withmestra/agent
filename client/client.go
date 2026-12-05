@@ -168,6 +168,7 @@ type reply struct {
 	status int
 	header http.Header
 	body   []byte
+	ts     int64 // the timestamp the request was signed with; 0 when unsigned
 }
 
 // do sends a request and returns the reply. A 401 clock reply is retried once with the offset implied by the
@@ -211,12 +212,13 @@ func (c *Client) send(ctx context.Context, r request) (reply, error) {
 	for k, v := range r.headers {
 		req.Header.Set(k, v)
 	}
+	var ts int64
 	if r.signID != "" {
 		c.mu.Lock()
 		off := c.offset
 		c.mu.Unlock()
 		// The signature covers the request target exactly as it goes on the wire.
-		ts := c.now().Add(off).Unix()
+		ts = c.now().Add(off).Unix()
 		req.Header.Set("Agent-Signature", protocol.SignRequest(c.key, r.signID, ts, r.method, req.URL.RequestURI(), r.body))
 	}
 	c.mu.Lock()
@@ -234,7 +236,7 @@ func (c *Client) send(ctx context.Context, r request) (reply, error) {
 	if int64(len(b)) > r.maxReply {
 		return reply{}, fmt.Errorf("client: reply is larger than %d bytes", r.maxReply)
 	}
-	return reply{status: resp.StatusCode, header: resp.Header, body: b}, nil
+	return reply{status: resp.StatusCode, header: resp.Header, body: b, ts: ts}, nil
 }
 
 type errorReply struct {
@@ -350,18 +352,26 @@ func (c *Client) Config(ctx context.Context, etag string) (ConfigReply, error) {
 	return ConfigReply{}, fail(rep)
 }
 
-// Heartbeat posts the device status (POST /heartbeat) and returns the server's commands and config etag.
-func (c *Client) Heartbeat(ctx context.Context, st protocol.Status) (protocol.HeartbeatReply, error) {
+// HeartbeatReply is the server's 200 answer to a heartbeat: the signed envelope, not verified here, and the
+// timestamp the request that got it was signed with (after a clock retry, the retry's). The caller opens the
+// envelope with protocol.OpenCommands against the keys it pins, the device id and TS.
+type HeartbeatReply struct {
+	Envelope protocol.Envelope
+	TS       int64
+}
+
+// Heartbeat posts the device status (POST /heartbeat) and returns the server's signed reply.
+func (c *Client) Heartbeat(ctx context.Context, st protocol.Status) (HeartbeatReply, error) {
 	rep, err := c.do(ctx, request{method: "POST", path: "/heartbeat", signID: c.id, ctype: "application/json",
-		body: jsonBody(protocol.Heartbeat{Status: st})})
+		body: jsonBody(protocol.Heartbeat{Status: st}), maxReply: maxEnvelopeRep})
 	if err != nil {
-		return protocol.HeartbeatReply{}, err
+		return HeartbeatReply{}, err
 	}
 	if rep.status != http.StatusOK {
-		return protocol.HeartbeatReply{}, fail(rep)
+		return HeartbeatReply{}, fail(rep)
 	}
-	var out protocol.HeartbeatReply
-	return out, decode(rep, &out)
+	out := HeartbeatReply{TS: rep.ts}
+	return out, decode(rep, &out.Envelope)
 }
 
 // Result posts a command's result (POST /commands/{id}/result). ErrNotFound means the server no longer holds

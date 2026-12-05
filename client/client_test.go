@@ -140,9 +140,13 @@ func TestPairingAndEveryRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hb, err := c.Heartbeat(ctx, protocol.Status{AgentVersion: "0.1.0", App: protocol.AppStatus{Kind: "none"}, Update: protocol.UpdateStatus{State: "idle"}})
+	signed, err := c.Heartbeat(ctx, protocol.Status{AgentVersion: "0.1.0", App: protocol.AppStatus{Kind: "none"}, Update: protocol.UpdateStatus{State: "idle"}})
+	if err != nil || signed.TS != e.clock.Now().Unix() {
+		t.Fatalf("Heartbeat = %+v, %v", signed, err)
+	}
+	hb, err := protocol.OpenCommands(signed.Envelope, e.srv.ServerPublicKeys(), id, signed.TS)
 	if err != nil || len(hb.Commands) != 1 || hb.Commands[0].ID != cmdID || hb.ConfigETag != cfg.ETag {
-		t.Fatalf("Heartbeat = %+v, %v", hb, err)
+		t.Fatalf("heartbeat reply = %+v, %v", hb, err)
 	}
 	if err := c.Result(ctx, cmdID, protocol.CommandResult{OK: true, Detail: "done"}); err != nil {
 		t.Fatal(err)
@@ -240,6 +244,19 @@ func TestClockSkewIsCorrectedOnce(t *testing.T) {
 	if got := e.total.Load() - before; got != 1 || e.unauth.Load() != 2 {
 		t.Fatalf("later request took %d attempts", got)
 	}
+	// A heartbeat that needed the clock retry returns the retry's timestamp, which is what the server's
+	// signed reply names.
+	retried := New(e.ts.URL, c.key, c.id, func() time.Time { return dev.Now() })
+	signed, err := retried.Heartbeat(ctx, protocol.Status{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signed.TS != e.clock.Now().Unix() {
+		t.Fatalf("reply ts %d, want the corrected %d", signed.TS, e.clock.Now().Unix())
+	}
+	if _, err := protocol.OpenCommands(signed.Envelope, e.srv.ServerPublicKeys(), c.id, signed.TS); err != nil {
+		t.Fatalf("reply to the retried heartbeat: %v", err)
+	}
 }
 
 func TestClockStillWrongAfterRetryIsAnError(t *testing.T) {
@@ -304,7 +321,7 @@ func TestOversizedReplyRefused(t *testing.T) {
 	}))
 	defer ts.Close()
 	c := New(ts.URL, newKey(t), "dev", epochNow)
-	if _, err := c.Heartbeat(context.Background(), protocol.Status{}); err == nil || !strings.Contains(err.Error(), "larger than") {
+	if err := c.Result(context.Background(), "c1", protocol.CommandResult{}); err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Fatalf("err = %v, want a size refusal", err)
 	}
 }

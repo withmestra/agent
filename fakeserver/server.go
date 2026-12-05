@@ -286,6 +286,15 @@ func (s *Server) sealLocked(d *device) (protocol.Envelope, error) {
 	return protocol.SealConfig(signer, cfg)
 }
 
+// replySignerLocked is the key a heartbeat reply is signed with: a current key once the device is known to hold
+// the current set, otherwise one it already pins, as for configs during a rotation.
+func (s *Server) replySignerLocked(d *device) ed25519.PrivateKey {
+	if sameKeys(d.pinned, pubs(s.serverKeys)) {
+		return s.serverKeys[0]
+	}
+	return s.signerFor(d.pinned)
+}
+
 // signerFor finds the private key (from the current or past sets) behind one of the keys a device pins.
 func (s *Server) signerFor(pinned []ed25519.PublicKey) ed25519.PrivateKey {
 	for _, k := range append(slices.Clone(s.retired), s.serverKeys...) {
@@ -637,8 +646,13 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "bad_request", "body is not a heartbeat")
 		return
 	}
+	ts, err := protocol.HeaderTS(r.Header.Get("Agent-Signature"))
+	if err != nil { // authDevice verified the header, so this cannot happen
+		writeError(w, 401, "signature", err.Error())
+		return
+	}
 	d.status = &hb.Status
-	reply := protocol.HeartbeatReply{Commands: []protocol.Command{}, ConfigETag: d.etag}
+	reply := protocol.HeartbeatReply{DeviceID: d.id, TS: ts, Commands: []protocol.Command{}, ConfigETag: d.etag}
 	for _, c := range d.queue {
 		if len(reply.Commands) == protocol.MaxCommands {
 			break // the rest go in the next heartbeat's reply
@@ -648,7 +662,12 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 			reply.Commands = append(reply.Commands, c.Command)
 		}
 	}
-	writeJSON(w, 200, reply)
+	env, err := protocol.SealCommands(s.replySignerLocked(d), reply)
+	if err != nil {
+		writeError(w, 500, "internal", err.Error())
+		return
+	}
+	writeJSON(w, 200, env)
 }
 
 func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {

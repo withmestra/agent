@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -272,6 +273,53 @@ func TestNewVersionWhoseConfigFetchKeepsBeingRefusedFailsAfterTheWindow(t *testi
 	}
 	if d := r.clock.Now().Sub(start); d < healthWindow {
 		t.Errorf("failed after %v, before the window", d)
+	}
+	if f.confirms.Load() != 0 {
+		t.Error("confirmed")
+	}
+}
+
+// A heartbeat the server refuses for a reason that is not the network or its own health (a bad signature, a
+// status it cannot read) fails the new build, as a refused config fetch does.
+func TestNewVersionWhoseHeartbeatIsRefusedFailsAfterTheWindow(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int32{400, 401} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			t.Parallel()
+			f := &fakeUpdater{enabled: true}
+			r, a := updaterRig(t, f)
+			expectCanceled(t, r.run(a, 2, nil))
+			f.pending.Store(true)
+			r.beatStatus.Store(status)
+			b := r.newAgent(func(o *Options) { o.Updater = f })
+			start := r.clock.Now()
+			if err := r.run(b, 1000, nil); !errors.Is(err, ErrUnhealthy) {
+				t.Fatalf("Run = %v, want ErrUnhealthy", err)
+			}
+			if d := r.clock.Now().Sub(start); d < healthWindow {
+				t.Errorf("failed after %v, before the window", d)
+			}
+			if f.confirms.Load() != 0 {
+				t.Error("confirmed")
+			}
+		})
+	}
+}
+
+// A new build whose heartbeat replies it refuses (it cannot verify them) is not confirmed either.
+func TestNewVersionThatRefusesItsHeartbeatRepliesFails(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	r, a := updaterRig(t, f)
+	expectCanceled(t, r.run(a, 2, nil))
+	f.pending.Store(true)
+	_, otherKey, _ := ed25519.GenerateKey(nil)
+	reply := `{"commands":[],"config_etag":""}`
+	r.override.Store(&reply)
+	r.replyKey.Store(&otherKey)
+	b := r.newAgent(func(o *Options) { o.Updater = f })
+	if err := r.run(b, 1000, nil); !errors.Is(err, ErrUnhealthy) {
+		t.Fatalf("Run = %v, want ErrUnhealthy", err)
 	}
 	if f.confirms.Load() != 0 {
 		t.Error("confirmed")

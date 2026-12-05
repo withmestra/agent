@@ -5,11 +5,15 @@ package protocol
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
-// Envelope is a signed message the device acts on: a config or removal, signed by a server key, or a release,
-// signed by a release key. Payload is the base64url of the JSON bytes that were signed; KeyID names the signing
+// ErrNotThisRequest: a heartbeat reply verified, but it names another device or answers another request.
+var ErrNotThisRequest = errors.New("protocol: the reply answers another device or request")
+
+// Envelope is a signed message the device acts on: a config, removal or heartbeat reply, signed by a server key,
+// or a release, signed by a release key. Payload is the base64url of the JSON bytes that were signed; KeyID names the signing
 // key (see KeyID); Sig is the base64url Ed25519 signature. Each purpose signs under its own prefix, so an
 // envelope made for one purpose never verifies as another.
 type Envelope struct {
@@ -113,4 +117,25 @@ func SealRelease(key ed25519.PrivateKey, r Release) (Envelope, error) {
 // The caller still validates the release (Release.Validate, platform, version).
 func OpenRelease(env Envelope, keys []ed25519.PublicKey, out *Release) error {
 	return open(releasePrefix, env, keys, out)
+}
+
+// SealCommands signs a heartbeat reply with a server key.
+func SealCommands(key ed25519.PrivateKey, r HeartbeatReply) (Envelope, error) {
+	return seal(commandsPrefix, key, r)
+}
+
+// OpenCommands verifies a heartbeat reply envelope against the server keys the caller trusts and checks that it
+// answers this request: it must name deviceID and ts, the timestamp of the Agent-Signature header the heartbeat
+// was sent with. A reply that verifies but names another device or timestamp returns ErrNotThisRequest. The
+// commands are not checked here: the caller validates them (HeartbeatReply.Validate, Command.Validate) and may
+// run the valid ones of a reply that breaks a limit.
+func OpenCommands(env Envelope, keys []ed25519.PublicKey, deviceID string, ts int64) (HeartbeatReply, error) {
+	var r HeartbeatReply
+	if err := open(commandsPrefix, env, keys, &r); err != nil {
+		return HeartbeatReply{}, err
+	}
+	if r.DeviceID != deviceID || r.TS != ts {
+		return HeartbeatReply{}, fmt.Errorf("%w: device %q ts %d", ErrNotThisRequest, r.DeviceID, r.TS)
+	}
+	return r, nil
 }

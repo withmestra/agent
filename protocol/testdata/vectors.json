@@ -84,6 +84,18 @@
         "sig": "OhAWIDOHhtP-_tLnxMH_mFJoGQH9GJrUHhwzIzBWZ3y8kMZgw_cTIBZ3tHC0PW0GoKkQwoociaLkT4_c4Xx3DQ"
       },
       "message_hex": "6d65737472612d6167656e742d636f6e6669672d76310a7b2272656d6f766564223a226465765f3031227d"
+    },
+    {
+      "name": "heartbeat-reply",
+      "signer": "server",
+      "purpose": "commands",
+      "payload_json": "{\"device_id\":\"dev_01\",\"ts\":1780000000,\"config_etag\":\"\\\"e7\\\"\",\"commands\":[{\"id\":\"c1\",\"action\":\"volume\",\"args\":{\"level\":30}}]}",
+      "envelope": {
+        "payload": "eyJkZXZpY2VfaWQiOiJkZXZfMDEiLCJ0cyI6MTc4MDAwMDAwMCwiY29uZmlnX2V0YWciOiJcImU3XCIiLCJjb21tYW5kcyI6W3siaWQiOiJjMSIsImFjdGlvbiI6InZvbHVtZSIsImFyZ3MiOnsibGV2ZWwiOjMwfX1dfQ",
+        "key_id": "24f6ed6acbfe1009c030d7ca567c33ca",
+        "sig": "mJXyEbZ71a_9guWTI86IAehms1n7KNt5nxahp_eSeR2OE44G5kNBrjUt1mxvzwjJi1j8G_zO3INOAqGww5F0BA"
+      },
+      "message_hex": "6d65737472612d6167656e742d636f6d6d616e64732d76310a7b226465766963655f6964223a226465765f3031222c227473223a313738303030303030302c22636f6e6669675f65746167223a225c2265375c22222c22636f6d6d616e6473223a5b7b226964223a226331222c22616374696f6e223a22766f6c756d65222c2261726773223a7b226c6576656c223a33307d7d5d7d"
     }
   ]
 }

@@ -30,10 +30,11 @@ const ClockWindow = 300 * time.Second
 const (
 	requestPrefix = "mestra-agent-v1\n"
 	// Envelope signing prefixes, one per purpose, so a signature made for one kind of envelope never verifies as
-	// another: configs (and removals) and releases.
-	configPrefix  = "mestra-agent-config-v1\n"
-	releasePrefix = "mestra-agent-release-v1\n"
-	headerVersion = "v1"
+	// another: configs (and removals), releases, and heartbeat replies (commands).
+	configPrefix   = "mestra-agent-config-v1\n"
+	releasePrefix  = "mestra-agent-release-v1\n"
+	commandsPrefix = "mestra-agent-commands-v1\n"
+	headerVersion  = "v1"
 )
 
 var b64 = base64.RawURLEncoding
@@ -143,6 +144,13 @@ func ValidID(s string) bool {
 func HeaderID(h string) (string, error) {
 	p, err := parseHeader(h)
 	return p.id, err
+}
+
+// HeaderTS returns the timestamp a signature header carries, without checking the signature. A server copies it
+// into its signed heartbeat reply (see SealCommands) after verifying the request.
+func HeaderTS(h string) (int64, error) {
+	p, err := parseHeader(h)
+	return p.ts, err
 }
 
 // VerifyRequest checks an Agent-Signature header against the request as received and returns the id it names.

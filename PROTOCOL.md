@@ -3,7 +3,8 @@
 This is the protocol between a Mestra Agent (the device) and a server. A server that implements it can manage
 agent devices; an agent that implements it can be managed by any such server. The Go package `protocol` in this
 repository is the reference implementation, and `protocol/testdata/vectors.json` holds test vectors (fixed keys,
-exact request headers and envelopes) for checking another implementation.
+exact request headers and envelopes, and the exact bytes each signature covers as `message_hex`) for checking
+another implementation.
 
 The keywords MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -40,8 +41,9 @@ The keywords MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 - **Device key.** The device generates an Ed25519 key pair on first run and keeps the private key. Its public
   key is registered at pairing. The server assigns the `device_id`.
-- **Server keys.** One or more Ed25519 public keys the server signs configs with. The device learns them at
-  pairing (`server_keys`), pins them, and may have them replaced by a signed config (see Config).
+- **Server keys.** One or more Ed25519 public keys the server signs configs, removals and heartbeat replies
+  with. The device learns them at pairing (`server_keys`), pins them, and may have them replaced by a signed
+  config (see Config).
 - **Release keys.** Ed25519 public keys that sign agent releases. They are fixed when the agent is built; a
   build with none cannot self-update. They are never delivered over the protocol.
 
@@ -100,7 +102,8 @@ the one clock retry, which changes `ts`.
 
 ## Signed envelopes
 
-Configs and releases are delivered in an envelope the device verifies before acting on anything in it:
+Configs, removals, heartbeat replies and releases are delivered in an envelope the device verifies before acting
+on anything in it:
 
 ```json
 {"payload": "<base64url of the JSON bytes>", "key_id": "<key id>", "sig": "<base64url signature>"}
@@ -117,13 +120,27 @@ with the prefix chosen by purpose, so a signature made for one purpose never ver
 | envelope | prefix | key |
 | --- | --- | --- |
 | config, removal | `"mestra-agent-config-v1\n"` | a server key |
+| heartbeat reply | `"mestra-agent-commands-v1\n"` | a server key |
 | release | `"mestra-agent-release-v1\n"` | a release key |
 
 where the payload bytes are the decoded `payload` (the exact bytes that were signed; they are not re-encoded
 before checking). The device looks up `key_id` among the keys it trusts for that kind of envelope (server keys
-for a config or removal, release keys for a release); an unknown id, a bad signature or a payload over 1 MiB
+for a config, removal or heartbeat reply, release keys for a release); an unknown id, a bad signature or a payload over 1 MiB
 (decoded) is refused, and nothing in the payload is used. The envelope carries no time, so a device with a wrong clock can
-still verify it.
+still verify it (a heartbeat reply is tied to its request by the request's `ts` instead; see `POST /heartbeat`).
+
+## What is protected
+
+- Every request after `POST /pair` is signed with the device key, so a server knows which device sent it.
+- Everything the device acts on is signed: configs, removals and heartbeat replies (which carry the commands and
+  `config_etag`) by a pinned server key, releases by a release key built into the agent. A network between the
+  device and the server, including a TLS-intercepting proxy, cannot make the device show another app, run a
+  command, erase its identity or install a build: it can only drop or delay replies, or send the unsigned ones
+  (`304`, `401`, `5xx`, a `204` with no release), none of which changes or erases anything on the device.
+- A heartbeat reply names the device and the `ts` of the request it answers, so it cannot be replayed to another
+  device or as the answer to a later heartbeat. A config carries `seq`, so an old one cannot be replayed. A
+  release must be newer than the running agent.
+- Requests themselves can be replayed within the clock window; see "Replay" above.
 
 ## Routes
 
@@ -165,6 +182,10 @@ Signed with `id=<pair_id>`, using the device key from `POST /pair`.
   the keys. A reply that breaks either rule is refused.
 - `410` `{"error":"expired"}`: the code expired; the device starts over with a new `POST /pair`.
 
+A server MUST NOT reuse a `device_id`: not for another device, and not for the same device after it was removed
+and paired again. Once a pairing is claimed, the server MUST answer the device's `GET /config` with `200` (or
+`304`): when the operator has set nothing yet, a config whose app is `{"kind": "none"}`.
+
 ### `GET /config`
 
 Signed with `id=<device_id>`. The device sends `If-None-Match` with the `ETag` of the config it holds, if any.
@@ -194,6 +215,9 @@ Signed with `id=<device_id>`. The device sends `If-None-Match` with the `ETag` o
     sending `server_keys`, until a later request shows the device stored the rotation config: its
     `If-None-Match` equals that config's `ETag` or the `ETag` of a config issued after it. Only then does it
     sign with the new keys and drop the old ones.
+  - The same rule holds for heartbeat replies: until the device is known to hold the new keys, a server signs
+    them with a key from the set it is known to hold. A device that has just taken new keys may refuse a reply
+    signed with an old one; it then fetches the config, which tells the server it holds the rotation.
   - A config that fails validation below is refused as a whole.
 
 **`app`** is one of
@@ -258,11 +282,19 @@ Request:
 `idle`, `downloading`, `installing`, `pending` (this build is a new version that has not yet confirmed it
 works), `failed`.
 
-Reply `200`:
+Reply `200`: an envelope (purpose heartbeat reply, prefix `"mestra-agent-commands-v1\n"`) signed by one of the
+server keys the device pins, whose payload is
 
 ```json
-{"commands": [{"id": "c1", "action": "volume", "args": {"level": 30}}], "config_etag": "\"abc\""}
+{"device_id": "<id>", "ts": 1780000000, "config_etag": "\"abc\"", "commands": [{"id": "c1", "action": "volume", "args": {"level": 30}}]}
 ```
+
+- `device_id` is the id the request was signed for, and `ts` is the `ts` of the request's `Agent-Signature`
+  header, copied exactly (after a clock retry, the retry's). The device MUST check both against the request it
+  just sent.
+- A reply that does not verify against the pinned keys, or names another device or another `ts`, is ignored as a
+  whole: the device runs none of its commands, does not follow its `config_etag`, erases nothing, and reports the
+  refusal in `last_error`. It then fetches the config (signed on its own) and carries on with the next heartbeat.
 
 The device fetches the config again when `config_etag` differs from the `ETag` of the config it holds; the two
 are compared byte for byte, quotes included. `commands` may be empty and has at most 32 entries; each `id` is in
