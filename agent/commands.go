@@ -171,6 +171,7 @@ func (a *Agent) exec(ctx context.Context, c protocol.Command) (res protocol.Comm
 			}
 			return failure(codeFailed, err), nil
 		}
+		a.updateNow = true // a refetch is also the operator's way to ask for a new build
 		return ok, nil
 
 	case protocol.ActionScreenshot:

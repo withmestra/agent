@@ -59,6 +59,42 @@ const (
 	errorMax            = 512
 )
 
+// Updater replaces the agent with a newer signed build (package update). The agent asks it to check for a
+// release now and then, and tells it when the running build has proved itself.
+type Updater interface {
+	// Enabled reports whether Check can do anything; a build without release keys cannot.
+	Enabled() bool
+	// Check installs a newer release if there is one and reports whether it did.
+	Check(ctx context.Context) (installed bool, err error)
+	// Pending reports whether the running build is an update that has not confirmed itself.
+	Pending() bool
+	// ConfirmHealthy records that the running build works.
+	ConfirmHealthy() error
+	// Status is the update state for the heartbeat.
+	Status() protocol.UpdateStatus
+}
+
+var (
+	// ErrUpdated is returned by Run when a new build was installed: the agent should exit with code 75 so the
+	// service manager starts it again through the launcher.
+	ErrUpdated = errors.New("agent: a new version was installed; restarting into it")
+	// ErrUnhealthy is returned by Run when a build that is an unconfirmed update could not fetch its config and
+	// show the app in time. Exiting lets the launcher count the start and, after a few, go back.
+	ErrUnhealthy = errors.New("agent: the new version did not become healthy in time")
+)
+
+const (
+	// updateEvery is the time between checks for a release; updateRetry the wait after a check failed.
+	// updateFirst is the wait before the first check after start.
+	updateEvery = 6 * time.Hour
+	updateRetry = 15 * time.Minute
+	updateFirst = 5 * time.Minute
+	// healthWindow is how long a new version has, from its start, to fetch the config and have the app on
+	// screen before it counts as having failed. healthPoll is how often it looks meanwhile.
+	healthWindow = 120 * time.Second
+	healthPoll   = 5 * time.Second
+)
+
 // Options configure an Agent. Client, State, Local, Ops and Kiosk are required.
 type Options struct {
 	// Client talks to the server as the paired device.
@@ -93,8 +129,10 @@ type Options struct {
 	// BootTime reports when the machine booted, unix seconds. Default: the system's uptime, or the time the
 	// agent started where that is not available.
 	BootTime func() (int64, error)
-	// Update reports the self-update state for the status. Default: {"state": "off"}.
+	// Update reports the self-update state for the status. Default: the Updater's, or {"state": "off"}.
 	Update func() protocol.UpdateStatus
+	// Updater, when set and enabled, checks for new agent builds and confirms the running one.
+	Updater Updater
 }
 
 // Agent is the running device agent: it sends heartbeats, runs the server's commands, follows the config, and
@@ -142,6 +180,13 @@ type Agent struct {
 	seenOrder  []string
 	rolledBack protocol.App // a bundle config that was rolled back and must not be installed again
 
+	// Self-update (Run's goroutine only, except upd's own fields).
+	upd        *updateJob
+	nextUpdate time.Time
+	updateNow  bool // a command asked for a check
+	fetchedOK  bool // the config was fetched from the server in this run
+	confirmed  bool
+
 	// Shared with other goroutines (status readers, the watchdog).
 	mu       sync.Mutex
 	applied  protocol.App
@@ -168,6 +213,9 @@ func New(o Options) (*Agent, error) {
 	}
 	if o.Sleep == nil {
 		o.Sleep = RealSleep
+	}
+	if o.Update == nil && o.Updater != nil {
+		o.Update = o.Updater.Status
 	}
 	if o.DiskFreeMB == nil {
 		dir := o.State.Path()
@@ -349,6 +397,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.runCtx = ctx
 	a.appMu.Unlock()
 	defer a.stopInstall() // an install must not outlive Run
+	defer a.stopUpdate()  // nor an update check
 
 	if a.o.Local.AppURL(protocol.App{Kind: protocol.AppBundle}) == "" {
 		if _, err := a.o.Local.Start(ctx); err != nil {
@@ -363,6 +412,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.applyApp(ctx)
 	a.nextWatch = a.now().Add(a.dog.Every())
+	a.nextUpdate = a.started.Add(updateFirst)
 
 	for {
 		now := a.now()
@@ -376,6 +426,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.watch(ctx)
 		a.applyVolume(ctx)
 		a.applySchedule(ctx)
+		a.selfUpdate(ctx)
+		if a.fatal != nil {
+			return a.fatal
+		}
 
 		now = a.now()
 		if a.nextBeat.Sub(now) > a.wait {
@@ -387,6 +441,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		if a.nextWatch.Before(wake) {
 			wake = a.nextWatch
+		}
+		if t := a.nextUpdateWake(now); !t.IsZero() && t.Before(wake) {
+			wake = t
 		}
 		if t := a.sched.Next(now); !t.IsZero() && t.Before(wake) {
 			wake = t
@@ -509,7 +566,10 @@ func (a *Agent) syncConfig(ctx context.Context) error {
 		a.markUnknown()
 	case err != nil:
 		a.log.Warn("config fetch failed", "error", err)
-	case changed:
+	case !changed:
+		a.fetchedOK = true
+	default:
+		a.fetchedOK = true
 		a.log.Info("config changed", "seq", cfg.Seq)
 		a.applyConfig(ctx, cfg)
 	}

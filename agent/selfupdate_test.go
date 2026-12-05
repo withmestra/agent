@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"withmestra.com/agent/protocol"
+)
+
+// fakeUpdater is an Updater whose answers the test sets.
+type fakeUpdater struct {
+	enabled   bool
+	pending   atomic.Bool
+	installed bool
+	err       error
+	status    protocol.UpdateStatus
+
+	checks   atomic.Int32
+	confirms atomic.Int32
+}
+
+func (f *fakeUpdater) Enabled() bool { return f.enabled }
+func (f *fakeUpdater) Check(context.Context) (bool, error) {
+	f.checks.Add(1)
+	return f.installed, f.err
+}
+func (f *fakeUpdater) Pending() bool { return f.pending.Load() }
+func (f *fakeUpdater) ConfirmHealthy() error {
+	f.confirms.Add(1)
+	f.pending.Store(false)
+	return nil
+}
+func (f *fakeUpdater) Status() protocol.UpdateStatus { return f.status }
+
+// settle waits for the update check in flight, so the next round sees its result: a real loop is woken by it.
+func settle(a *Agent) {
+	if j := a.upd; j != nil {
+		<-j.finished
+	}
+}
+
+func updaterRig(t *testing.T, f *fakeUpdater) (*loopRig, *Agent) {
+	t.Helper()
+	r := newLoopRig(t)
+	r.set(protocol.App{Kind: protocol.AppURL, URL: "https://example.com/"}, protocol.Settings{HeartbeatS: 60})
+	return r, r.newAgent(func(o *Options) { o.Updater = f })
+}
+
+func TestInstalledUpdateEndsRunWithErrUpdated(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true, installed: true}
+	r, a := updaterRig(t, f)
+	start := r.clock.Now()
+	err := r.run(a, 100, func(int) { settle(a) })
+	if !errors.Is(err, ErrUpdated) {
+		t.Fatalf("Run = %v, want ErrUpdated", err)
+	}
+	if f.checks.Load() != 1 {
+		t.Errorf("%d checks", f.checks.Load())
+	}
+	if d := r.clock.Now().Sub(start); d < updateFirst {
+		t.Errorf("first check after %v, want at least %v", d, updateFirst)
+	}
+}
+
+func TestChecksAreScheduledAndFailuresRetriedSooner(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		err    error
+		gap    time.Duration
+		checks int32
+	}{
+		"nothing new": {nil, updateEvery, 3},
+		"failed":      {errors.New("no network"), updateRetry, 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := &fakeUpdater{enabled: true, err: c.err}
+			r, a := updaterRig(t, f)
+			// Run until the clock has passed the horizon that fits the expected number of checks. A check's
+			// result is collected on the round after it, one heartbeat (a minute) later.
+			horizon := updateFirst + time.Duration(c.checks-1)*(c.gap+time.Minute) + 30*time.Second
+			start := r.clock.Now()
+			var err error
+			func() {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				a.o.Sleep = func(sctx context.Context, d time.Duration) error {
+					settle(a)
+					r.clock.Add(d)
+					if r.clock.Now().Sub(start) > horizon {
+						cancel()
+						return ctx.Err()
+					}
+					return nil
+				}
+				err = a.Run(ctx)
+			}()
+			expectCanceled(t, err)
+			if got := f.checks.Load(); got != c.checks {
+				t.Errorf("%d checks in %v, want %d", got, horizon, c.checks)
+			}
+		})
+	}
+}
+
+func TestRefetchCommandChecksForAnUpdateNow(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	r, a := updaterRig(t, f)
+	r.queue("refetch", "")
+	start := r.clock.Now()
+	expectCanceled(t, r.run(a, 2, func(int) { settle(a) }))
+	if f.checks.Load() != 1 || r.clock.Now().Sub(start) >= updateFirst {
+		t.Errorf("%d checks after %v", f.checks.Load(), r.clock.Now().Sub(start))
+	}
+}
+
+func TestDisabledUpdaterIsNeverAsked(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: false, status: protocol.UpdateStatus{State: "off"}}
+	r, a := updaterRig(t, f)
+	r.queue("refetch", "")
+	expectCanceled(t, r.run(a, 3*int(updateFirst/time.Minute), nil))
+	if f.checks.Load() != 0 {
+		t.Errorf("%d checks", f.checks.Load())
+	}
+	if st := r.status().Update; st.State != "off" {
+		t.Errorf("update status = %+v", st)
+	}
+}
+
+func TestStatusShowsTheUpdatersState(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true, status: protocol.UpdateStatus{State: "downloading", Version: "1.2.3"}}
+	r, a := updaterRig(t, f)
+	expectCanceled(t, r.run(a, 1, nil))
+	if st := r.status().Update; st != f.status {
+		t.Errorf("update status = %+v", st)
+	}
+}
+
+func TestNewVersionConfirmsAfterConfigAndApp(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	f.pending.Store(true)
+	r, a := updaterRig(t, f)
+	expectCanceled(t, r.run(a, 3, nil))
+	if f.confirms.Load() != 1 {
+		t.Fatalf("%d confirmations, want 1", f.confirms.Load())
+	}
+	if f.checks.Load() != 0 {
+		t.Error("looked for another update before confirming")
+	}
+}
+
+func TestNewVersionWithADeadKioskIsNotConfirmedAndFailsAfterTheWindow(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	f.pending.Store(true)
+	r, a := updaterRig(t, f)
+	r.kiosk.dead = true
+	start := r.clock.Now()
+	err := r.run(a, 1000, nil)
+	if !errors.Is(err, ErrUnhealthy) {
+		t.Fatalf("Run = %v, want ErrUnhealthy", err)
+	}
+	if d := r.clock.Now().Sub(start); d != healthWindow {
+		t.Errorf("failed after %v, want %v", d, healthWindow)
+	}
+	if f.confirms.Load() != 0 || f.checks.Load() != 0 {
+		t.Errorf("confirms %d, checks %d", f.confirms.Load(), f.checks.Load())
+	}
+}
+
+func TestNewVersionThatCannotReachTheServerFailsEvenFromAStoredConfig(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	r, a := updaterRig(t, f)
+	// An earlier run stored the config; this run's server is down.
+	expectCanceled(t, r.run(a, 2, nil))
+	f.pending.Store(true)
+	r.down.Store(true)
+	b := r.newAgent(func(o *Options) { o.Updater = f })
+	if err := r.run(b, 1000, nil); !errors.Is(err, ErrUnhealthy) {
+		t.Fatalf("Run = %v, want ErrUnhealthy", err)
+	}
+	if f.confirms.Load() != 0 {
+		t.Error("confirmed without reaching the server")
+	}
+}
+
+func TestPendingStatusOtherThanThisRunIsIgnored(t *testing.T) {
+	t.Parallel()
+	// Pending reports false for a build that is not the pending one, so nothing is confirmed or failed.
+	f := &fakeUpdater{enabled: true}
+	r, a := updaterRig(t, f)
+	r.kiosk.dead = true
+	expectCanceled(t, r.run(a, 300, nil))
+	if f.confirms.Load() != 0 {
+		t.Error("confirmed")
+	}
+}

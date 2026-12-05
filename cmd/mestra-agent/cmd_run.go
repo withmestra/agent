@@ -25,6 +25,7 @@ import (
 	"withmestra.com/agent/platform/linux"
 	"withmestra.com/agent/state"
 	"withmestra.com/agent/store"
+	"withmestra.com/agent/update"
 )
 
 // serverEnv names the environment variable that gives the server address when --server is not used.
@@ -41,6 +42,28 @@ type runEnv struct {
 	newOps func(d *state.Dir, panel *panelctl.Control, deviceID func() string) device.Ops
 	// newKiosk makes the browser. srv is the local server, which serves the status page.
 	newKiosk func(d *state.Dir, srv *localapi.Server) agent.Kiosk
+	// newUpdater makes the self-updater for a paired device. Nil means no self-update.
+	newUpdater func(c *client.Client, httpClient *http.Client) agent.Updater
+}
+
+// exitUpdated is the exit code of an agent that installed a new version: the service manager starts it again,
+// and the launcher starts the new version.
+const exitUpdated = 75
+
+// realUpdater is the updater for a build installed in the versioned layout, trusting the release keys the
+// build was made with. It is off (and says so in the status) for a build with no keys or another layout.
+func realUpdater(c *client.Client, httpClient *http.Client) agent.Updater {
+	keys, err := update.ParseKeys(update.CompiledKeys)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mestra-agent: %v; self-update is off\n", err)
+		keys = nil
+	}
+	var root string
+	if exe, err := os.Executable(); err == nil {
+		root, _ = update.RootOf(exe)
+	}
+	return update.New(update.Options{Client: c, HTTP: httpClient, ReleaseKeys: keys, Platform: runtime.GOOS + "-" + runtime.GOARCH,
+		Version: agent.Version, Root: root})
 }
 
 func linuxEnv() runEnv {
@@ -53,6 +76,7 @@ func linuxEnv() runEnv {
 		newKiosk: func(d *state.Dir, srv *localapi.Server) agent.Kiosk {
 			return linux.NewKiosk(linux.KioskConfig{State: d, Offline: func(msg string) string { return srv.OfflineURL(msg, "") }})
 		},
+		newUpdater: realUpdater,
 	}
 }
 
@@ -148,8 +172,14 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 			fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
 			return 1
 		}
+		cl := client.New(p.ServerURL, key, p.DeviceID, env.now)
+		var updater agent.Updater
+		if env.newUpdater != nil {
+			updater = env.newUpdater(cl, httpClient)
+		}
 		a, err := agent.New(agent.Options{
-			Client:  client.New(p.ServerURL, key, p.DeviceID, env.now),
+			Client:  cl,
+			Updater: updater,
 			State:   d,
 			Bundles: bundles,
 			Cache:   media,
@@ -170,6 +200,9 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 		switch err := a.Run(ctx); {
 		case ctx.Err() != nil:
 			return 130
+		case errors.Is(err, agent.ErrUpdated):
+			fmt.Fprintln(stderr, "mestra-agent: restarting into the new version")
+			return exitUpdated
 		case errors.Is(err, agent.ErrRemoved):
 			deviceID.Store("")
 			say("This screen was removed from the server", "")

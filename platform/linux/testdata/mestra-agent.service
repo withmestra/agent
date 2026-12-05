@@ -9,9 +9,9 @@ Wants=network-online.target
 Type=simple
 # The server address is only needed for the first pairing: MESTRA_AGENT_SERVER=https://... in this file.
 EnvironmentFile=-/etc/mestra-agent/agent.env
-ExecStart=/usr/local/bin/mestra-agent run --state /var/lib/mestra-agent
-# 130 is how the agent exits when it is stopped.
-SuccessExitStatus=130
+ExecStart=/opt/mestra-agent/mestra-agent-launch run --state /var/lib/mestra-agent
+# 130 is how the agent exits when it is stopped, 75 how it exits after installing an update.
+SuccessExitStatus=130 75
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

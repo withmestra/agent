@@ -20,7 +20,8 @@ const (
 
 // UnitConfig holds the places the unit files point at. DefaultUnitConfig has the values the packages use.
 type UnitConfig struct {
-	// Binary is the agent executable.
+	// Binary is what the service runs: the launcher, which starts the installed agent version (and goes back to
+	// the previous one when an update does not come up).
 	Binary string
 	// StateDir is the agent's state directory.
 	StateDir string
@@ -32,7 +33,7 @@ type UnitConfig struct {
 // DefaultUnitConfig is the layout the packages install.
 func DefaultUnitConfig() UnitConfig {
 	return UnitConfig{
-		Binary:        "/usr/local/bin/mestra-agent",
+		Binary:        "/opt/mestra-agent/mestra-agent-launch",
 		StateDir:      "/var/lib/mestra-agent",
 		KioskStateDir: "/var/lib/mestra-agent-kiosk",
 	}
@@ -53,8 +54,8 @@ func AgentUnit(c UnitConfig) string {
 	b.WriteString("# The server address is only needed for the first pairing: MESTRA_AGENT_SERVER=https://... in this file.\n")
 	b.WriteString("EnvironmentFile=-/etc/mestra-agent/agent.env\n")
 	fmt.Fprintf(&b, "ExecStart=%s run --state %s\n", c.Binary, c.StateDir)
-	b.WriteString("# 130 is how the agent exits when it is stopped.\n")
-	b.WriteString("SuccessExitStatus=130\n")
+	b.WriteString("# 130 is how the agent exits when it is stopped, 75 how it exits after installing an update.\n")
+	b.WriteString("SuccessExitStatus=130 75\n")
 	b.WriteString("Restart=always\n")
 	b.WriteString("RestartSec=5\n")
 	b.WriteString("NoNewPrivileges=yes\n")
