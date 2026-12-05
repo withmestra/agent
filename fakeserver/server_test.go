@@ -257,7 +257,7 @@ func TestPairRequestChecks(t *testing.T) {
 	}
 	wantError(t, post([]byte(`{"public_key":"nope"}`)), 400, "bad_request")
 	wantError(t, post([]byte(`not json`)), 400, "bad_request")
-	wantError(t, post(bytes.Repeat([]byte("x"), 70<<10)), 413, "too_large")
+	wantError(t, post(bytes.Repeat([]byte("x"), 1<<20+1)), 413, "too_large")
 }
 
 func TestPollNeedsThePairKey(t *testing.T) {
@@ -462,8 +462,11 @@ func TestCommandResults(t *testing.T) {
 	if got := e.srv.Results(devID); len(got) != 1 || got[0] != want {
 		t.Fatalf("results %+v", got)
 	}
-	// Once answered, it is no longer pending.
-	wantError(t, c.do("POST", "/commands/"+id+"/result", []byte(`{"ok":true}`)), 404, "not_found")
+	// A repeat is 204 and changes nothing.
+	wantStatus(t, c.do("POST", "/commands/"+id+"/result", []byte(`{"ok":true}`)), 204)
+	if got := e.srv.Results(devID); len(got) != 1 || got[0] != want {
+		t.Fatalf("results after a repeat %+v", got)
+	}
 	if got := e.srv.Results("ghost"); got != nil {
 		t.Fatalf("results of an unknown device: %v", got)
 	}
@@ -554,6 +557,27 @@ func TestRelease(t *testing.T) {
 	}
 }
 
+// fetch is GET /config with an If-None-Match header (empty for none).
+func (c *client) fetch(inm string) *httptest.ResponseRecorder {
+	c.t.Helper()
+	target := protocol.BasePath + "/config"
+	req := httptest.NewRequest("GET", target, nil)
+	if inm != "" {
+		req.Header.Set("If-None-Match", inm)
+	}
+	req.Header.Set("Agent-Signature", protocol.SignRequest(c.key, c.id, c.e.clk.Now().Unix(), "GET", target, nil))
+	return c.serve(req)
+}
+
+func pubOf(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed25519.PublicKey) }
+
+func openConfig(t *testing.T, rec *httptest.ResponseRecorder, keys ...ed25519.PublicKey) (protocol.Config, error) {
+	t.Helper()
+	var cfg protocol.Config
+	err := protocol.OpenConfig(decode[protocol.Envelope](t, rec), keys, &cfg)
+	return cfg, err
+}
+
 func TestKeyRotation(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -568,39 +592,75 @@ func TestKeyRotation(t *testing.T) {
 	if err := e.srv.RotateKeys(nil); err == nil {
 		t.Fatal("rotation to no keys accepted")
 	}
-	// The device still pins the old keys; the config it gets carries the new ones, signed by the old key.
-	rec := c.do("GET", "/config", nil)
+	// The device pins the old keys; the config it gets carries the new ones, signed by the old key.
+	rec := c.fetch("")
 	wantStatus(t, rec, 200)
-	var cfg protocol.Config
-	if err := protocol.OpenConfig(decode[protocol.Envelope](t, rec), old, &cfg); err != nil {
+	cfg, err := openConfig(t, rec, old...)
+	if err != nil {
 		t.Fatalf("rotation config not signed by the old key: %v", err)
 	}
-	want := []string{protocol.EncodePublicKey(k1.Public().(ed25519.PublicKey)), protocol.EncodePublicKey(k2.Public().(ed25519.PublicKey))}
-	if cfg.Seq != 2 || len(cfg.ServerKeys) != 2 || cfg.ServerKeys[0] != want[0] || cfg.ServerKeys[1] != want[1] {
+	if cfg.Seq != 2 || len(cfg.ServerKeys) != 2 || cfg.ServerKeys[0] != protocol.EncodePublicKey(pubOf(k1)) ||
+		cfg.ServerKeys[1] != protocol.EncodePublicKey(pubOf(k2)) {
 		t.Fatalf("rotation config %+v", cfg)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	etag := rec.Header().Get("ETag")
 
-	// Having fetched it, the device is on the new keys: the next config is signed by the new first key.
+	// Showing the ETag proves the device stored it: the server then signs with the new first key.
+	wantStatus(t, c.fetch(etag), 304)
 	if _, err := e.srv.SetConfig(devID, protocol.App{Kind: protocol.AppNone}, protocol.Settings{}); err != nil {
 		t.Fatal(err)
 	}
-	rec = c.do("GET", "/config", nil)
-	var next protocol.Config
-	if err := protocol.OpenConfig(decode[protocol.Envelope](t, rec), []ed25519.PublicKey{k1.Public().(ed25519.PublicKey)}, &next); err != nil || next.Seq != 3 {
+	rec = c.fetch(etag)
+	wantStatus(t, rec, 200)
+	next, err := openConfig(t, rec, pubOf(k1))
+	if err != nil || next.Seq != 3 || len(next.ServerKeys) != 0 {
 		t.Fatalf("next config %+v err %v", next, err)
 	}
-	if len(next.ServerKeys) != 0 {
-		t.Fatalf("keys repeated: %v", next.ServerKeys)
-	}
-	if err := protocol.OpenConfig(decode[protocol.Envelope](t, rec), old, &next); err == nil {
+	if _, err := openConfig(t, rec, old...); err == nil {
 		t.Fatal("still signed with the old key")
 	}
 }
 
-func TestKeyRotationBeforeDeviceFetches(t *testing.T) {
+func TestKeyRotationSurvivesALostReply(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	c := e.newClient(t)
+	devID := c.pair()
+	old := e.srv.ServerPublicKeys()
+	k1 := genKey(t)
+	e.srv.RotateKeys([]ed25519.PrivateKey{k1})
+
+	// The reply with the rotation config is lost, or the device refuses it: it sends no new ETag. Whatever
+	// the server issues next must still verify with the old keys and still carry the new ones.
+	wantStatus(t, c.fetch(""), 200)
+	e.srv.SetConfig(devID, protocol.App{Kind: protocol.AppNone}, protocol.Settings{HeartbeatS: 30})
+	rec := c.fetch("")
+	wantStatus(t, rec, 200)
+	cfg, err := openConfig(t, rec, old...)
+	if err != nil || cfg.Seq != 3 || len(cfg.ServerKeys) != 1 || cfg.ServerKeys[0] != protocol.EncodePublicKey(pubOf(k1)) {
+		t.Fatalf("config %+v err %v", cfg, err)
+	}
+	// A stale ETag of the config from before the rotation does not confirm it either.
+	e.srv.SetConfig(devID, protocol.App{Kind: protocol.AppNone}, protocol.Settings{HeartbeatS: 40})
+	preRotation := `"not-an-issued-etag"`
+	rec = c.fetch(preRotation)
+	if _, err := openConfig(t, rec, old...); err != nil {
+		t.Fatalf("unconfirmed rotation: config not signed by the old key: %v", err)
+	}
+	// Now the device stores the latest config and says so; from then on the new keys sign.
+	etag := rec.Header().Get("ETag")
+	wantStatus(t, c.fetch(etag), 304)
+	e.srv.SetConfig(devID, protocol.App{Kind: protocol.AppNone}, protocol.Settings{HeartbeatS: 50})
+	next, err := openConfig(t, c.fetch(etag), pubOf(k1))
+	if err != nil || next.Seq != 5 {
+		t.Fatalf("after confirmation: %+v err %v", next, err)
+	}
+}
+
+func TestSecondRotationBeforeConfirmation(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	c := e.newClient(t)
@@ -608,15 +668,11 @@ func TestKeyRotationBeforeDeviceFetches(t *testing.T) {
 	old := e.srv.ServerPublicKeys()
 	k1, k2 := genKey(t), genKey(t)
 	e.srv.RotateKeys([]ed25519.PrivateKey{k1})
-	// A second rotation before the device fetched anything: still reachable from the keys it pins.
 	e.srv.RotateKeys([]ed25519.PrivateKey{k2})
 	e.srv.SetConfig(devID, protocol.App{Kind: protocol.AppNone}, protocol.Settings{})
-	var cfg protocol.Config
-	if err := protocol.OpenConfig(decode[protocol.Envelope](t, c.do("GET", "/config", nil)), old, &cfg); err != nil {
-		t.Fatalf("not signed by the key the device pins: %v", err)
-	}
-	if len(cfg.ServerKeys) != 1 || cfg.ServerKeys[0] != protocol.EncodePublicKey(k2.Public().(ed25519.PublicKey)) {
-		t.Fatalf("keys %v", cfg.ServerKeys)
+	cfg, err := openConfig(t, c.fetch(""), old...)
+	if err != nil || len(cfg.ServerKeys) != 1 || cfg.ServerKeys[0] != protocol.EncodePublicKey(pubOf(k2)) {
+		t.Fatalf("config %+v err %v", cfg, err)
 	}
 }
 
@@ -624,21 +680,102 @@ func TestKeyRotationBetweenClaimAndPoll(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	c := e.newClient(t)
+	old := e.srv.ServerPublicKeys()
 	code := c.start()
 	devID, _ := e.srv.Claim(code)
 	k1 := genKey(t)
 	e.srv.RotateKeys([]ed25519.PrivateKey{k1})
-	// The device learns the new keys at pairing, so its config must be signed by one of them.
+	// The device pins the keys of the claim; its config carries the new ones, signed by an old key.
 	rec := c.do("GET", "/pair/"+c.id, nil)
 	wantStatus(t, rec, 200)
-	if got := decode[protocol.PairResult](t, rec); len(got.ServerKeys) != 1 || got.ServerKeys[0] != protocol.EncodePublicKey(k1.Public().(ed25519.PublicKey)) {
+	got := decode[protocol.PairResult](t, rec)
+	if len(got.ServerKeys) != 1 || got.ServerKeys[0] != protocol.EncodePublicKey(old[0]) {
 		t.Fatalf("pair result %+v", got)
 	}
 	c.id = devID
-	var cfg protocol.Config
-	if err := protocol.OpenConfig(decode[protocol.Envelope](t, c.do("GET", "/config", nil)), e.srv.ServerPublicKeys(), &cfg); err != nil {
-		t.Fatalf("config not signed by a pinned key: %v", err)
+	cfg, err := openConfig(t, c.fetch(""), old...)
+	if err != nil || len(cfg.ServerKeys) != 1 || cfg.ServerKeys[0] != protocol.EncodePublicKey(pubOf(k1)) {
+		t.Fatalf("config %+v err %v", cfg, err)
 	}
+}
+
+func TestHeartbeatCapsCommands(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	c := e.newClient(t)
+	devID := c.pair()
+	total := protocol.MaxCommands + 5
+	for range total {
+		if _, err := e.srv.Queue(devID, protocol.Command{Action: "reboot"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := c.heartbeat()
+	if len(first.Commands) != protocol.MaxCommands {
+		t.Fatalf("first reply has %d commands", len(first.Commands))
+	}
+	if err := first.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	second := c.heartbeat()
+	if len(second.Commands) != 5 {
+		t.Fatalf("second reply has %d commands", len(second.Commands))
+	}
+	seen := map[string]bool{}
+	for _, cmd := range append(first.Commands, second.Commands...) {
+		if seen[cmd.ID] {
+			t.Fatalf("command %s delivered twice", cmd.ID)
+		}
+		seen[cmd.ID] = true
+	}
+	if len(c.heartbeat().Commands) != 0 {
+		t.Fatal("commands left over")
+	}
+}
+
+func TestBadCommandIDsAreRefused(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	c := e.newClient(t)
+	devID := c.pair()
+	for _, id := range []string{"has space", "a/b", "caf\u00e9", strings.Repeat("x", 65), "a\nb"} {
+		if _, err := e.srv.Queue(devID, protocol.Command{ID: id, Action: "reboot"}); err == nil {
+			t.Errorf("Queue accepted id %q", id)
+		}
+		rec := e.admin(t, "POST", "/admin/devices/"+devID+"/commands", map[string]any{"id": id, "action": "reboot"})
+		wantStatus(t, rec, 400)
+	}
+	if _, err := e.srv.Queue(devID, protocol.Command{ID: "ok_id-1", Action: ""}); err == nil {
+		t.Error("empty action accepted")
+	}
+	if got := c.heartbeat(); len(got.Commands) != 0 {
+		t.Fatalf("a refused command was queued: %+v", got.Commands)
+	}
+}
+
+func TestAdminRefusesOtherHosts(t *testing.T) {
+	t.Parallel()
+	for host, want := range map[string]int{"127.0.0.1": 200, "127.0.0.1:8088": 200, "localhost:1": 200, "[::1]:9": 200,
+		"example.com": 403, "evil.example:8088": 403, "192.168.1.5": 403} {
+		s := New(Options{})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/admin/keys", nil)
+		req.Host = host
+		s.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("host %q: status %d, want %d", host, rec.Code, want)
+		}
+	}
+	s := New(Options{AdminAnyHost: true})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/admin/keys", nil)
+	req.Host = "demo.internal"
+	s.ServeHTTP(rec, req)
+	wantStatus(t, rec, 200)
+	// The agent routes never look at Host.
+	rec = httptest.NewRecorder()
+	New(Options{}).ServeHTTP(rec, httptest.NewRequest("GET", protocol.BasePath+"/config", nil))
+	wantError(t, rec, 401, "signature")
 }
 
 func TestRotationHook(t *testing.T) {
@@ -658,7 +795,9 @@ func TestGeneratedKeysAndDefaultClock(t *testing.T) {
 		t.Fatal("keys were not generated")
 	}
 	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, httptest.NewRequest("GET", "/admin/keys", nil))
+	req := httptest.NewRequest("GET", "/admin/keys", nil)
+	req.Host = "localhost:8088"
+	s.ServeHTTP(rec, req)
 	wantStatus(t, rec, 200)
 }
 
@@ -684,7 +823,9 @@ func (e *env) admin(t *testing.T, method, path string, body any) *httptest.Respo
 		r = bytes.NewReader(jsonBody(t, b))
 	}
 	rec := httptest.NewRecorder()
-	e.srv.ServeHTTP(rec, httptest.NewRequest(method, path, r))
+	req := httptest.NewRequest(method, path, r)
+	req.Host = "127.0.0.1:8088"
+	e.srv.ServeHTTP(rec, req)
 	return rec
 }
 

@@ -30,7 +30,8 @@ The keywords MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
   digits.
 - Times are unix seconds (UTC) unless a field says otherwise.
 - Error replies are `{"error": "<code>"}` with an optional `"message"` for people. Codes used here: `clock`,
-  `signature`, `unknown_device`, `bad_request`, `too_large`, `not_found`, `expired`, and, in a command result's
+  `signature`, `unknown_device`, `bad_request`, `too_large`, `not_found`, `expired`, `internal` (a fault on the
+  server's side, sent with a `5xx` status), and, in a command result's
   `error` field, `unsupported`.
 - The device honours the system's proxy settings (`HTTPS_PROXY`, `NO_PROXY`) and certificate store; the protocol
   does not mention them again.
@@ -187,6 +188,12 @@ Signed with `id=<device_id>`. The device sends `If-None-Match` with the `ETag` o
   - `server_keys` is optional. When present it **replaces** the pinned set (key rotation) and has 1 to 8
     distinct keys (an empty list is refused): the same config must be signed by a key in the set the device
     already holds.
+  - **Rotating keys.** A server SHOULD NOT treat the device as holding the new keys when it serves the
+    config that carries them: the reply can be lost, or the device can crash before it stores the config, or
+    refuse it. It SHOULD keep signing configs with a key from the set the device is known to hold, and keep
+    sending `server_keys`, until a later request shows the device stored the rotation config: its
+    `If-None-Match` equals that config's `ETag` or the `ETag` of a config issued after it. Only then does it
+    sign with the new keys and drop the old ones.
   - A config that fails validation below is refused as a whole.
 
 **`app`** is one of

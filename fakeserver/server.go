@@ -37,7 +37,7 @@ const pollAfterS = 5
 
 // Request body limits for routes the protocol gives none for.
 const (
-	smallBodyLimit     = 64 << 10
+	smallBodyLimit     = 1 << 20
 	heartbeatBodyLimit = protocol.MaxEnvelopePayload
 )
 
@@ -52,8 +52,14 @@ var (
 type Options struct {
 	// ServerKey signs configs. Its public key is what devices pin at pairing.
 	ServerKey ed25519.PrivateKey
+	// ServerKeys, if set, is the whole server key set (the first signs) and replaces ServerKey.
+	ServerKeys []ed25519.PrivateKey
 	// ReleaseKey signs release envelopes.
 	ReleaseKey ed25519.PrivateKey
+	// AdminAnyHost lets the admin routes answer requests whatever their Host header says. By default they
+	// answer only 127.0.0.1, localhost and [::1], which stops a web page from reaching them through DNS
+	// rebinding.
+	AdminAnyHost bool
 	// Now is the server's clock, used for the clock window, the Date header and pairing-code expiry.
 	Now func() time.Time
 	// OnRotate, if set, is called with the new server keys whenever RotateKeys changes them, so a command
@@ -63,9 +69,10 @@ type Options struct {
 
 // Server is the fake agent server. Create it with New.
 type Server struct {
-	now      func() time.Time
-	onRotate func([]ed25519.PrivateKey)
-	mux      *http.ServeMux
+	now          func() time.Time
+	onRotate     func([]ed25519.PrivateKey)
+	adminAnyHost bool
+	mux          *http.ServeMux
 
 	mu         sync.Mutex
 	serverKeys []ed25519.PrivateKey // current set; the first signs once devices have pinned it
@@ -96,9 +103,8 @@ type device struct {
 	hostname string
 	pinned   []ed25519.PublicKey // the server keys the device is known to hold
 	config   protocol.Config
-	env      protocol.Envelope
-	signer   ed25519.PublicKey // key that signed env
-	removal  *protocol.Envelope // set by Remove: GET /config answers 410 with it
+	carried  map[string][]ed25519.PublicKey // etag -> server keys of each config issued with server_keys
+	removal  *protocol.Envelope             // set by Remove: GET /config answers 410 with it
 	etag     string
 	seq      int64
 	queue    []*command // in order queued
@@ -131,9 +137,12 @@ func New(opts Options) *Server {
 	if s.now == nil {
 		s.now = time.Now
 	}
-	if opts.ServerKey == nil {
+	if len(opts.ServerKeys) > 0 {
+		s.serverKeys = slices.Clone(opts.ServerKeys)
+	} else if opts.ServerKey == nil {
 		s.serverKeys = []ed25519.PrivateKey{newKey()}
 	}
+	s.adminAnyHost = opts.AdminAnyHost
 	if s.releaseKey == nil {
 		s.releaseKey = newKey()
 	}
@@ -246,29 +255,40 @@ func (s *Server) SetConfig(deviceID string, app protocol.App, settings protocol.
 	return s.issueLocked(d, app, settings)
 }
 
-// issueLocked builds, signs and stores the device's next config. While the device has not yet been given the
-// current server keys, the config carries them and is signed by a key the device already pins.
+// issueLocked stores the device's next config. It is signed when served (see sealLocked), because which keys
+// sign it and whether it carries server_keys depend on what the device is known to hold at that moment.
 func (s *Server) issueLocked(d *device, app protocol.App, settings protocol.Settings) (int64, error) {
 	cfg := protocol.Config{DeviceID: d.id, Seq: d.seq + 1, App: app, Settings: settings}
-	signer := s.serverKeys[0]
-	if !sameKeys(d.pinned, pubs(s.serverKeys)) {
-		cfg.ServerKeys = encodeKeys(pubs(s.serverKeys))
-		signer = s.signerFor(d.pinned)
-	}
-	env, err := protocol.SealConfig(signer, cfg)
+	payload, err := json.Marshal(cfg)
 	if err != nil {
 		return 0, err
 	}
-	payload, _ := protocol.Decode(env.Payload)
 	sum := sha256.Sum256(payload)
-	d.seq, d.config, d.env, d.signer = cfg.Seq, cfg, env, pub(signer)
+	d.seq, d.config = cfg.Seq, cfg
 	d.etag = `"` + hex.EncodeToString(sum[:8]) + `"`
 	return cfg.Seq, nil
 }
 
+// sealLocked signs the device's current config. While the device is not known to hold the server's current
+// keys, the config carries them and is signed by a key the device already pins; the device counts as holding
+// them only when confirmCarried sees it present the ETag of a config served that way.
+func (s *Server) sealLocked(d *device) (protocol.Envelope, error) {
+	cfg := d.config
+	signer := s.serverKeys[0]
+	if current := pubs(s.serverKeys); !sameKeys(d.pinned, current) {
+		cfg.ServerKeys = encodeKeys(current)
+		signer = s.signerFor(d.pinned)
+		if d.carried == nil {
+			d.carried = map[string][]ed25519.PublicKey{}
+		}
+		d.carried[d.etag] = current
+	}
+	return protocol.SealConfig(signer, cfg)
+}
+
 // signerFor finds the private key (from the current or past sets) behind one of the keys a device pins.
 func (s *Server) signerFor(pinned []ed25519.PublicKey) ed25519.PrivateKey {
-	for _, k := range s.retired {
+	for _, k := range append(slices.Clone(s.retired), s.serverKeys...) {
 		if slices.ContainsFunc(pinned, func(p ed25519.PublicKey) bool { return p.Equal(pub(k)) }) {
 			return k
 		}
@@ -291,6 +311,9 @@ func (s *Server) Queue(deviceID string, c protocol.Command) (string, error) {
 	}
 	if c.ID == "" {
 		c.ID = "c-" + randomHex(6)
+	}
+	if err := c.Validate(); err != nil {
+		return "", fmt.Errorf("fakeserver: %w", err)
 	}
 	if s.commands[c.ID] != nil {
 		return "", fmt.Errorf("fakeserver: command id %q already used", c.ID)
@@ -363,8 +386,9 @@ func (s *Server) PublishRelease(r protocol.Release) error {
 }
 
 // RotateKeys makes newKeys (one to protocol.MaxServerKeys) the server's key set. Every device gets a new
-// config, signed by a key it already pins, that carries the new public keys. Once a device has fetched that
-// config the server signs with the new first key.
+// config, signed by a key it already pins, that carries the new public keys. Configs keep carrying them, and
+// stay signed by a key the device pins, until a request from the device shows it holds one (its If-None-Match
+// names that config's ETag); only then does the server sign with the new first key.
 func (s *Server) RotateKeys(newKeys []ed25519.PrivateKey) error {
 	if len(newKeys) == 0 || len(newKeys) > protocol.MaxServerKeys {
 		return fmt.Errorf("fakeserver: need 1 to %d keys", protocol.MaxServerKeys)
@@ -545,16 +569,9 @@ func (s *Server) handlePairPoll(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 410, "expired", "")
 			return
 		}
-		keys := pubs(s.serverKeys)
-		d.pinned = keys
-		if !slices.ContainsFunc(keys, func(k ed25519.PublicKey) bool { return k.Equal(d.signer) }) {
-			// Keys rotated between the claim and this poll: the stored config is signed by a key the
-			// device will not pin, so issue it again.
-			if _, err := s.issueLocked(d, d.config.App, d.config.Settings); err != nil {
-				writeError(w, 500, "internal", err.Error())
-				return
-			}
-		}
+		// The keys the device is known to hold. If the server rotated since the claim, the config carries
+		// the new ones.
+		keys := d.pinned
 		writeJSON(w, 200, protocol.PairResult{DeviceID: d.id, ServerKeys: encodeKeys(keys)})
 	case !s.now().Before(p.expires):
 		writeError(w, 410, "expired", "the pairing code expired")
@@ -573,31 +590,31 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusGone, d.removal)
 		return
 	}
+	confirmCarried(d, r.Header.Get("If-None-Match"))
 	if matchesETag(r.Header.Get("If-None-Match"), d.etag) {
 		w.Header().Set("ETag", d.etag)
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	if len(d.config.ServerKeys) > 0 {
-		// The device now holds the keys this config carries.
-		if keys, err := parseKeys(d.config.ServerKeys); err == nil {
+	w.Header().Set("ETag", d.etag)
+	env, err := s.sealLocked(d)
+	if err != nil {
+		writeError(w, 500, "internal", err.Error())
+		return
+	}
+	writeJSON(w, 200, env)
+}
+
+// confirmCarried records that the device holds the server keys a config carried, once a request shows it has
+// stored that config: its If-None-Match names the config's ETag. Serving the config proves nothing, since the
+// reply can be lost or the device can refuse it, so until then the server keeps signing with keys the device
+// already pins and keeps sending server_keys.
+func confirmCarried(d *device, ifNoneMatch string) {
+	for _, part := range strings.Split(ifNoneMatch, ",") {
+		if keys, ok := d.carried[strings.TrimSpace(part)]; ok {
 			d.pinned = keys
 		}
 	}
-	w.Header().Set("ETag", d.etag)
-	writeJSON(w, 200, d.env)
-}
-
-func parseKeys(in []string) ([]ed25519.PublicKey, error) {
-	out := make([]ed25519.PublicKey, 0, len(in))
-	for _, k := range in {
-		p, err := protocol.ParsePublicKey(k)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, nil
 }
 
 func matchesETag(header, etag string) bool {
@@ -623,6 +640,9 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	d.status = &hb.Status
 	reply := protocol.HeartbeatReply{Commands: []protocol.Command{}, ConfigETag: d.etag}
 	for _, c := range d.queue {
+		if len(reply.Commands) == protocol.MaxCommands {
+			break // the rest go in the next heartbeat's reply
+		}
 		if !c.delivered && !c.done {
 			c.delivered = true
 			reply.Commands = append(reply.Commands, c.Command)
@@ -638,8 +658,12 @@ func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.mu.Unlock()
 	c := s.commands[r.PathValue("id")]
-	if c == nil || c.device != d.id || c.done {
-		writeError(w, 404, "not_found", "not a pending command of this device")
+	if c == nil || c.device != d.id {
+		writeError(w, 404, "not_found", "not a command of this device")
+		return
+	}
+	if c.done { // a repeat of a result already posted changes nothing
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	var res protocol.CommandResult

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -28,16 +29,36 @@ import (
 //	PUT  /admin/release                    a release payload (signed with the release key)
 //	POST /admin/rotate                     {"count": 1} makes new server keys -> {"server_keys": [...]}
 func (s *Server) registerAdmin() {
-	s.mux.HandleFunc("GET /admin/keys", s.adminKeys)
-	s.mux.HandleFunc("GET /admin/pairs", s.adminPairs)
-	s.mux.HandleFunc("POST /admin/claim", s.adminClaim)
-	s.mux.HandleFunc("GET /admin/devices", s.adminDevices)
-	s.mux.HandleFunc("PUT /admin/devices/{id}/config", s.adminConfig)
-	s.mux.HandleFunc("POST /admin/devices/{id}/commands", s.adminQueue)
-	s.mux.HandleFunc("GET /admin/devices/{id}/results", s.adminResults)
-	s.mux.HandleFunc("GET /admin/uploads/{id}", s.adminUpload)
-	s.mux.HandleFunc("PUT /admin/release", s.adminRelease)
-	s.mux.HandleFunc("POST /admin/rotate", s.adminRotate)
+	handle := func(pattern string, h http.HandlerFunc) { s.mux.HandleFunc(pattern, s.loopbackOnly(h)) }
+	handle("GET /admin/keys", s.adminKeys)
+	handle("GET /admin/pairs", s.adminPairs)
+	handle("POST /admin/claim", s.adminClaim)
+	handle("GET /admin/devices", s.adminDevices)
+	handle("PUT /admin/devices/{id}/config", s.adminConfig)
+	handle("POST /admin/devices/{id}/commands", s.adminQueue)
+	handle("GET /admin/devices/{id}/results", s.adminResults)
+	handle("GET /admin/uploads/{id}", s.adminUpload)
+	handle("PUT /admin/release", s.adminRelease)
+	handle("POST /admin/rotate", s.adminRotate)
+}
+
+// loopbackOnly refuses a request whose Host is not this machine's loopback name, unless the server was told to
+// serve the admin routes to any host.
+func (s *Server) loopbackOnly(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.adminAnyHost {
+			host := r.Host
+			if hp, _, err := net.SplitHostPort(host); err == nil {
+				host = hp
+			}
+			host = strings.Trim(host, "[]")
+			if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+				writeError(w, http.StatusForbidden, "bad_request", "the admin API answers only on a loopback host name")
+				return
+			}
+		}
+		h(w, r)
+	}
 }
 
 func adminBody(w http.ResponseWriter, r *http.Request, v any) bool {
