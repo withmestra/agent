@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"syscall"
 
 	"withmestra.com/agent/agent"
 )
@@ -16,10 +17,10 @@ import (
 // version is set at build time with -X main.version=...
 var version = "dev"
 
-const usage = "usage: mestra-agent <command>\n\ncommands:\n  pair      pair this device with a server (--server URL, --state DIR)\n  reset     forget the pairing and identity (--yes, --state DIR)\n  version   print the version\n"
+const usage = "usage: mestra-agent <command>\n\ncommands:\n  run       run the agent (--server URL until paired, --state DIR)\n  pair      pair this device with a server (--server URL, --state DIR)\n  reset     forget the pairing and identity (--yes, --state DIR)\n  version   print the version\n"
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	agent.Version = version
 	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
@@ -37,6 +38,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "pair":
 		return runPair(ctx, args[1:], stdout, stderr, agent.RealSleep)
+	case "run":
+		return runOnLinux(ctx, args[1:], stdout, stderr)
 	case "reset":
 		return runReset(args[1:], stdout, stderr)
 	default:

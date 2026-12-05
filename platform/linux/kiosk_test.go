@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package linux
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"image"
+	"image/png"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"withmestra.com/agent/agent"
+)
+
+var update = flag.Bool("update", false, "rewrite the golden unit files and the packaged copies")
+
+var _ agent.Kiosk = (*Kiosk)(nil)
+
+func TestUnitFilesMatchGolden(t *testing.T) {
+	t.Parallel()
+	c := DefaultUnitConfig()
+	for name, got := range map[string]string{
+		AgentUnitName: AgentUnit(c),
+		KioskUnitName: KioskUnit(c),
+	} {
+		golden := filepath.Join("testdata", name)
+		packaged := filepath.Join("..", "..", "packaging", "linux", name)
+		if *update {
+			for _, p := range []string{golden, packaged} {
+				if err := os.WriteFile(p, []byte(got), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, p := range []string{golden, packaged} {
+			want, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(want) != got {
+				t.Errorf("%s differs from the generated unit (run: go test ./platform/linux -run TestUnitFilesMatchGolden -update)\n--- generated\n%s\n--- file\n%s", p, got, want)
+			}
+		}
+	}
+}
+
+func TestUnitFilesAreSane(t *testing.T) {
+	t.Parallel()
+	c := DefaultUnitConfig()
+	for name, unit := range map[string]string{AgentUnitName: AgentUnit(c), KioskUnitName: KioskUnit(c)} {
+		if !strings.Contains(unit, "\nRestart=always\n") || !strings.Contains(unit, "\nRestartSec=") {
+			t.Errorf("%s: no restart policy", name)
+		}
+	}
+	k := KioskUnit(c)
+	for _, want := range []string{"User=mestra-kiosk\n", "TTYPath=/dev/tty1\n", "PAMName=login\n", "cage -s -- chromium --kiosk --no-first-run " +
+		"--noerrdialogs --disable-translate --remote-debugging-address=127.0.0.1 --remote-debugging-port="} {
+		if !strings.Contains(k, want) {
+			t.Errorf("kiosk unit lacks %q", want)
+		}
+	}
+	if strings.Contains(AgentUnit(c), "User=") {
+		t.Error("the agent unit must run as root (no User=)")
+	}
+	// The browser must be able to read everything its unit names: the agent's state directory is private.
+	if strings.Contains(k, "--user-data-dir="+c.StateDir+"/") {
+		t.Error("the browser profile is inside the agent's private state directory")
+	}
+}
+
+func TestShowWritesTheURLAndRestartsTheUnit(t *testing.T) {
+	t.Parallel()
+	d := newState(t)
+	ports := 0
+	k, r := kioskWith(t, KioskConfig{State: d, FreePort: func() (int, error) { ports++; return 40123, nil }})
+	const page = "http://127.0.0.1:5000/app/index.html#mestra-agent=abc"
+	if err := k.Show(t.Context(), page); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != page {
+		t.Fatalf("kiosk-url = %q", got)
+	}
+	if got, _ := os.ReadFile(d.Path("devtools-port")); strings.TrimSpace(string(got)) != "40123" {
+		t.Fatalf("devtools-port = %q", got)
+	}
+	if want := []string{"systemctl restart mestra-agent-kiosk.service"}; !reflect.DeepEqual(r.all(), want) {
+		t.Fatalf("commands = %q, want %q", r.all(), want)
+	}
+	// The port is chosen once and kept.
+	if err := k.Show(t.Context(), "http://127.0.0.1:5000/app/other.html"); err != nil {
+		t.Fatal(err)
+	}
+	if ports != 1 {
+		t.Fatalf("FreePort called %d times, want 1", ports)
+	}
+	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != "http://127.0.0.1:5000/app/other.html" {
+		t.Fatalf("kiosk-url = %q", got)
+	}
+	// A new Kiosk over the same state reuses the stored port.
+	k2, _ := kioskWith(t, KioskConfig{State: d, FreePort: func() (int, error) { t.Error("port chosen again"); return 1, nil }})
+	if err := k2.Show(t.Context(), page); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestShowFailures(t *testing.T) {
+	t.Parallel()
+	k, r := kioskWith(t, KioskConfig{FreePort: func() (int, error) { return 40123, nil }})
+	r.answer = func(c call) ([]byte, error) {
+		return []byte("Failed to restart: Unit not found.\n"), errors.New("exit status 5")
+	}
+	err := k.Show(t.Context(), "http://127.0.0.1:5000/")
+	if err == nil || !strings.Contains(err.Error(), "Unit not found") {
+		t.Fatalf("err = %v, want systemctl's message", err)
+	}
+	k2, _ := kioskWith(t, KioskConfig{FreePort: func() (int, error) { return 0, errors.New("no ports") }})
+	if err := k2.Show(t.Context(), "http://127.0.0.1:5000/"); err == nil || !strings.Contains(err.Error(), "no ports") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRestartShowsTheLastPageAgain(t *testing.T) {
+	t.Parallel()
+	d := newState(t)
+	k, r := kioskWith(t, KioskConfig{State: d, FreePort: func() (int, error) { return 40123, nil }})
+	if err := k.Restart(t.Context()); err == nil {
+		t.Fatal("Restart before any Show succeeded")
+	}
+	if len(r.all()) != 0 {
+		t.Fatalf("commands before any Show: %q", r.all())
+	}
+	k.Show(t.Context(), "http://127.0.0.1:5000/a")
+	if err := k.Restart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"systemctl restart mestra-agent-kiosk.service", "systemctl restart mestra-agent-kiosk.service"}; !reflect.DeepEqual(r.all(), want) {
+		t.Fatalf("commands = %q", r.all())
+	}
+	if err := k.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if last := r.all()[2]; last != "systemctl stop mestra-agent-kiosk.service" {
+		t.Fatalf("Stop ran %q", last)
+	}
+}
+
+func TestAliveNeedsTheUnitAndAnAnsweringBrowser(t *testing.T) {
+	t.Parallel()
+	dt := newFakeDevTools(t)
+	d := newState(t)
+	k, r := kioskWith(t, KioskConfig{State: d, FreePort: func() (int, error) { return dt.port, nil }})
+	if err := k.Show(t.Context(), "http://127.0.0.1:5000/"); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := k.Alive(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("Alive = %v, %v; want true", ok, err)
+	}
+	if got := r.all()[len(r.all())-1]; got != "systemctl is-active mestra-agent-kiosk.service" {
+		t.Fatalf("last command %q", got)
+	}
+	if m := <-dt.Seen; m != "Runtime.evaluate" {
+		t.Fatalf("DevTools got %q", m)
+	}
+
+	// The unit is not active: the browser is not asked.
+	r.answer = func(c call) ([]byte, error) {
+		if c.Args[0] == "is-active" {
+			return []byte("inactive\n"), errors.New("exit status 3")
+		}
+		return nil, nil
+	}
+	if ok, err := k.Alive(t.Context()); ok || err != nil {
+		t.Fatalf("inactive unit: Alive = %v, %v; want false, nil", ok, err)
+	}
+	select {
+	case m := <-dt.Seen:
+		t.Fatalf("the browser was asked (%s) although the unit is inactive", m)
+	default:
+	}
+
+	// systemctl itself failed to run.
+	r.answer = func(c call) ([]byte, error) { return nil, errors.New("executable file not found") }
+	if _, err := k.Alive(t.Context()); err == nil {
+		t.Fatal("no error when systemctl cannot run")
+	}
+}
+
+func TestAliveFalseWhenDevToolsDoesNotAnswer(t *testing.T) {
+	t.Parallel()
+	for name, setup := range map[string]func(*fakeDevTools){
+		// The fake reads the request and never replies; only the timeout can end the call.
+		"silent":  func(f *fakeDevTools) { f.Respond = func(*srvWS, int, string) { f.wait() } },
+		"no page": func(f *fakeDevTools) { f.NoPage = true },
+		"wrong answer": func(f *fakeDevTools) {
+			f.Respond = func(ws *srvWS, id int, _ string) {
+				ws.reply(id, map[string]any{"result": map[string]any{"type": "number", "value": 3}})
+			}
+		},
+		"exception": func(f *fakeDevTools) {
+			f.Respond = func(ws *srvWS, id int, _ string) {
+				ws.reply(id, map[string]any{"result": map[string]any{"type": "object"}, "exceptionDetails": map[string]any{"text": "boom"}})
+			}
+		},
+		"error": func(f *fakeDevTools) {
+			f.Respond = func(ws *srvWS, id int, _ string) { ws.replyError(id, -32000, "Target closed") }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dt := newFakeDevTools(t)
+			setup(dt)
+			// The timeout is far shorter than the real 5 seconds. The silent fake never answers, so the result
+			// does not depend on how fast the machine is.
+			k, _ := kioskWith(t, KioskConfig{FreePort: func() (int, error) { return dt.port, nil }, AliveTimeout: 20 * time.Millisecond})
+			if err := k.Show(t.Context(), "http://127.0.0.1:5000/"); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := k.Alive(t.Context()); ok || err != nil {
+				t.Fatalf("Alive = %v, %v; want false, nil", ok, err)
+			}
+		})
+	}
+}
+
+func TestAliveFalseBeforeTheBrowserWasEverStarted(t *testing.T) {
+	t.Parallel()
+	k, _ := kioskWith(t, KioskConfig{})
+	if ok, err := k.Alive(t.Context()); ok || err != nil {
+		t.Fatalf("Alive = %v, %v", ok, err)
+	}
+}
+
+func TestDevToolsHandlesEventsPingsAndFragments(t *testing.T) {
+	t.Parallel()
+	dt := newFakeDevTools(t)
+	dt.Respond = func(ws *srvWS, id int, _ string) {
+		ws.text([]byte(`{"method":"Page.frameNavigated","params":{}}`)) // an event, not our answer
+		ws.text([]byte(`{"id":99,"result":{}}`))                        // an answer to something else
+		ws.frame(0x80|opPing, []byte("hi"))                             // the client must pong, not fail
+		body := []byte(`{"id":` + "1" + `,"result":{"result":{"type":"number","value":2}}}`)
+		ws.frame(opText, body[:10]) // first fragment, FIN clear
+		ws.frame(opContinuation, body[10:20])
+		ws.frame(0x80|opContinuation, body[20:])
+	}
+	d := newState(t)
+	if err := d.WriteJSON("devtools-port", dt.port); err != nil {
+		t.Fatal(err)
+	}
+	if err := newDevTools(func() (string, error) { return devToolsAddr(d) }).responsive(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDevToolsContextEndsACall(t *testing.T) {
+	t.Parallel()
+	dt := newFakeDevTools(t)
+	dt.Respond = func(*srvWS, int, string) { dt.wait() }
+	d := newState(t)
+	d.WriteJSON("devtools-port", dt.port)
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() { <-dt.Seen; cancel() }() // cancel once the request has arrived: the call is stuck waiting for the answer
+	err := newDevTools(func() (string, error) { return devToolsAddr(d) }).responsive(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func noisePNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	rng := rand.New(rand.NewPCG(1, 2))
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i := range img.Pix {
+		img.Pix[i] = byte(rng.Uint32())
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestScreenshotDecodesAPNGFromDevTools(t *testing.T) {
+	t.Parallel()
+	dt := newFakeDevTools(t)
+	// Noise does not compress: the reply is far over 64 KiB, which exercises the long frame length.
+	dt.ScreenshotPNG = noisePNG(t, 320, 200)
+	if len(dt.ScreenshotPNG) < 1<<16 {
+		t.Fatalf("test image is only %d bytes", len(dt.ScreenshotPNG))
+	}
+	d := newState(t)
+	d.WriteJSON("devtools-port", dt.port)
+	o := NewOps(OpsConfig{State: d})
+	got, err := o.Screenshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(got))
+	if err != nil {
+		t.Fatalf("the screenshot is not a PNG: %v", err)
+	}
+	if b := img.Bounds(); b.Dx() != 320 || b.Dy() != 200 {
+		t.Fatalf("size %v", b)
+	}
+	if !bytes.Equal(got, dt.ScreenshotPNG) {
+		t.Fatal("the bytes changed on the way")
+	}
+	if m := <-dt.Seen; m != "Page.captureScreenshot" {
+		t.Fatalf("DevTools got %q", m)
+	}
+}
+
+func TestScreenshotFailures(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		setup func(*fakeDevTools)
+		port  bool
+	}{
+		"not a png": {func(f *fakeDevTools) { f.ScreenshotPNG = []byte("plain text") }, true},
+		"error": {func(f *fakeDevTools) {
+			f.Respond = func(ws *srvWS, id int, _ string) { ws.replyError(id, -32000, "no") }
+		}, true},
+		"no page": {func(f *fakeDevTools) { f.NoPage = true }, true},
+		"no port": {func(*fakeDevTools) {}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dt := newFakeDevTools(t)
+			tc.setup(dt)
+			d := newState(t)
+			if tc.port {
+				d.WriteJSON("devtools-port", dt.port)
+			}
+			if _, err := NewOps(OpsConfig{State: d}).Screenshot(t.Context()); err == nil {
+				t.Fatal("no error")
+			}
+		})
+	}
+	if _, err := NewOps(OpsConfig{}).Screenshot(t.Context()); err == nil {
+		t.Fatal("no error without a state directory")
+	}
+}
+
+// Review focus: no network at boot. A page on another server is not opened until that server answers; the
+// status page is shown meanwhile, and replaced as soon as the server can be reached.
+
+type probeScript struct {
+	up    atomic.Bool
+	calls atomic.Int32
+}
+
+func (p *probeScript) probe(context.Context, string) error {
+	p.calls.Add(1)
+	if p.up.Load() {
+		return nil
+	}
+	return errors.New("dial tcp: network is unreachable")
+}
+
+func offlineURL(msg string) string {
+	return "http://127.0.0.1:5000/offline#message=" + strings.ReplaceAll(msg, " ", "+")
+}
+
+func TestOfflinePageShownUntilTheAppServerAnswers(t *testing.T) {
+	t.Parallel()
+	d := newState(t)
+	var p probeScript
+	sleepCh := make(chan struct{})
+	exited := make(chan struct{})
+	sleep := func(ctx context.Context, _ time.Duration) error {
+		select {
+		case <-sleepCh:
+			return nil
+		case <-ctx.Done():
+			close(exited)
+			return ctx.Err()
+		}
+	}
+	restarted := make(chan call, 8)
+	k, r := kioskWith(t, KioskConfig{State: d, Offline: offlineURL, Probe: p.probe, Sleep: sleep,
+		FreePort: func() (int, error) { return 40123, nil }})
+	r.each = restarted
+	const app = "https://app.example.com/screen#mestra-agent=abc"
+
+	if err := k.Show(t.Context(), app); err != nil {
+		t.Fatal(err)
+	}
+	<-restarted
+	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != offlineURL("Waiting for network") {
+		t.Fatalf("while the server is down the browser is on %q", got)
+	}
+
+	// Two rounds of waiting with the server still down: nothing changes. Each send returns only once the wait
+	// loop is back at its sleep, so the probe of the earlier round is done.
+	sleepCh <- struct{}{}
+	sleepCh <- struct{}{}
+	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != offlineURL("Waiting for network") {
+		t.Fatalf("browser moved to %q before the server answered", got)
+	}
+	if n := len(r.all()); n != 1 {
+		t.Fatalf("%d commands, want only the first restart", n)
+	}
+
+	p.up.Store(true)
+	sleepCh <- struct{}{}
+	<-restarted // the second restart is the app
+	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != app {
+		t.Fatalf("browser is on %q, want the app", got)
+	}
+	// The wait is over: no further probing.
+	n := p.calls.Load()
+	if err := k.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if p.calls.Load() != n {
+		t.Fatal("kept probing after the app was shown")
+	}
+}
+
+func TestReachableAppIsOpenedAtOnce(t *testing.T) {
+	t.Parallel()
+	d := newState(t)
+	var p probeScript
+	p.up.Store(true)
+	k, r := kioskWith(t, KioskConfig{State: d, Offline: offlineURL, Probe: p.probe, FreePort: func() (int, error) { return 1, nil }})
+	const app = "https://app.example.com/screen#x"
+	if err := k.Show(t.Context(), app); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != app || len(r.all()) != 1 {
+		t.Fatalf("browser on %q after %q", got, r.all())
+	}
+}
+
+func TestPagesOfTheAgentAreNeverProbed(t *testing.T) {
+	t.Parallel()
+	var p probeScript // down
+	k, _ := kioskWith(t, KioskConfig{Offline: offlineURL, Probe: p.probe, FreePort: func() (int, error) { return 1, nil }})
+	for _, page := range []string{
+		"http://127.0.0.1:41873/app/index.html#mestra-agent=x",
+		"http://localhost:41873/offline#message=hi",
+		"data:text/html;charset=utf-8;base64,AAAA",
+	} {
+		if err := k.Show(t.Context(), page); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.calls.Load() != 0 {
+		t.Fatalf("%d probes of the agent's own pages", p.calls.Load())
+	}
+	for page, want := range map[string]bool{
+		"https://app.example.com/": true, "http://10.0.0.5:8080/x": true, "http://[2001:db8::1]/": true,
+		"http://127.0.0.1:1/": false, "http://localhost/": false, "http://[::1]:80/": false, "data:text/html,x": false, "": false,
+	} {
+		if got := needsNetwork(page); got != want {
+			t.Errorf("needsNetwork(%q) = %v", page, got)
+		}
+	}
+}
+
+func TestANewPageEndsTheWaitForTheNetwork(t *testing.T) {
+	t.Parallel()
+	var p probeScript // stays down
+	exited := make(chan struct{})
+	var once sync.Once
+	sleep := func(ctx context.Context, _ time.Duration) error {
+		<-ctx.Done()
+		once.Do(func() { close(exited) })
+		return ctx.Err()
+	}
+	d := newState(t)
+	k, _ := kioskWith(t, KioskConfig{State: d, Offline: offlineURL, Probe: p.probe, Sleep: sleep, FreePort: func() (int, error) { return 1, nil }})
+	if err := k.Show(t.Context(), "https://app.example.com/a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Show(t.Context(), "http://127.0.0.1:41873/app/index.html"); err != nil {
+		t.Fatal(err)
+	}
+	<-exited
+	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != "http://127.0.0.1:41873/app/index.html" {
+		t.Fatalf("browser on %q", got)
+	}
+}
+
+func TestStopEndsTheWaitForTheNetwork(t *testing.T) {
+	t.Parallel()
+	var p probeScript
+	exited := make(chan struct{})
+	sleep := func(ctx context.Context, _ time.Duration) error {
+		<-ctx.Done()
+		close(exited)
+		return ctx.Err()
+	}
+	k, _ := kioskWith(t, KioskConfig{Offline: offlineURL, Probe: p.probe, Sleep: sleep, FreePort: func() (int, error) { return 1, nil }})
+	if err := k.Show(t.Context(), "https://app.example.com/a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	<-exited
+}
+
+func TestWithoutAStatusPageTheAppIsOpenedAnyway(t *testing.T) {
+	t.Parallel()
+	var p probeScript
+	d := newState(t)
+	k, _ := kioskWith(t, KioskConfig{State: d, Probe: p.probe, FreePort: func() (int, error) { return 1, nil }})
+	if err := k.Show(t.Context(), "https://app.example.com/a"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != "https://app.example.com/a" {
+		t.Fatalf("browser on %q", got)
+	}
+}

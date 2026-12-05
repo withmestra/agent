@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mestra Agent</title>
+<style>
+  html, body { margin: 0; height: 100%; background: black; color: silver; font: 3vmin system-ui, sans-serif; }
+  body { display: grid; place-items: center; text-align: center; }
+  main { max-width: 80vw; }
+  #code { font-size: 14vmin; letter-spacing: 0.15em; color: white; margin: 0.2em 0; font-variant-numeric: tabular-nums; }
+  #message { margin: 0.5em 0; overflow-wrap: anywhere; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <p id="message">Waiting for network</p>
+  <p id="code" hidden></p>
+</main>
+<script>
+  // The page is the same for every message: what to say comes in the fragment (message=...&code=...), which no
+  // server sees, and is set as text, never as markup.
+  (function () {
+    var p = new URLSearchParams(location.hash.slice(1));
+    var message = p.get("message");
+    var code = p.get("code");
+    if (message) document.getElementById("message").textContent = message;
+    if (code) {
+      var el = document.getElementById("code");
+      el.textContent = code;
+      el.hidden = false;
+    }
+  })();
+</script>
+</body>
+</html>

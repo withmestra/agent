@@ -15,6 +15,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -237,6 +239,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch p := r.URL.Path; {
+	case p == "/offline":
+		serveOffline(w, r)
 	case p == "/app" || strings.HasPrefix(p, "/app/"):
 		s.serveApp(w, r)
 	case strings.HasPrefix(p, "/cache/"):
@@ -245,6 +249,48 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveAPI(w, r, strings.TrimPrefix(p, "/api/v1/"))
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "no such path")
+	}
+}
+
+// offlinePage is the built-in page for what the screen has to say when there is no app to show: the pairing
+// code, or that the device is waiting for the network. It reads what to say from the URL fragment and sets it as
+// text.
+//
+//go:embed offline.html
+var offlinePage []byte
+
+// OfflineURL returns the address of the built-in status page with message (and, when it is not empty, a pairing
+// code shown large) in the fragment. It returns "" before Start. The page needs no token and reflects nothing
+// into markup, so a browser that cannot reach any other page can still show it.
+func (s *Server) OfflineURL(message, code string) string {
+	s.mu.Lock()
+	base := s.base
+	s.mu.Unlock()
+	if base == "" {
+		return ""
+	}
+	v := url.Values{}
+	if message != "" {
+		v.Set("message", message)
+	}
+	if code != "" {
+		v.Set("code", code)
+	}
+	return base + "/offline#" + v.Encode()
+}
+
+func serveOffline(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+	h.Set("Content-Length", strconv.Itoa(len(offlinePage)))
+	if r.Method == http.MethodGet {
+		w.Write(offlinePage)
 	}
 }
 

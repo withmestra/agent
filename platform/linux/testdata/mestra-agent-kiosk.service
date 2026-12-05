@@ -1,0 +1,32 @@
+# Mestra Agent kiosk: Chromium full screen in the cage compositor. The agent starts and restarts it.
+[Unit]
+Description=Mestra Agent kiosk browser
+Documentation=https://github.com/withmestra/agent
+After=systemd-user-sessions.service getty@tty1.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+User=mestra-kiosk
+PAMName=login
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+# A screen with no keyboard or mouse still starts.
+Environment=WLR_LIBINPUT_NO_DEVICES=1
+LoadCredential=kiosk-url:/var/lib/mestra-agent/kiosk-url
+LoadCredential=devtools-port:/var/lib/mestra-agent/devtools-port
+StateDirectory=mestra-agent-kiosk
+StateDirectoryMode=0700
+# $$ is a literal $ in a unit file; the shell does the substitution.
+ExecStart=/bin/sh -c 'exec cage -s -- chromium --kiosk --no-first-run --noerrdialogs --disable-translate --remote-debugging-address=127.0.0.1 --remote-debugging-port="$$(cat "$$CREDENTIALS_DIRECTORY/devtools-port")" --user-data-dir=/var/lib/mestra-agent-kiosk/chromium "$$(cat "$$CREDENTIALS_DIRECTORY/kiosk-url")"'
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=full

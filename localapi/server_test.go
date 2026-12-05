@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -942,5 +943,51 @@ func TestBodyLimitOnEveryWrite(t *testing.T) {
 	}
 	if len(e.dev.Calls()) != 0 || len(e.panel.did) != 0 {
 		t.Fatal("an oversized body reached the device")
+	}
+}
+
+func TestOfflinePage(t *testing.T) {
+	t.Parallel()
+	e := setup(t, false, appOrigin)
+	// No token is needed, and a fragment never reaches the server.
+	resp := e.do(t, "GET", "/offline", nil)
+	body := wantStatus(t, resp, 200)
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("Content-Type %q", ct)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("Content-Security-Policy %q", csp)
+	}
+	if !strings.Contains(body, "textContent") || strings.Contains(body, "innerHTML") {
+		t.Fatal("the page must set the message as text")
+	}
+	wantStatus(t, e.do(t, "HEAD", "/offline", nil), 200)
+	wantError(t, e.do(t, "POST", "/offline", nil), 405, "method_not_allowed")
+	// The same Host and Origin rules as everything else.
+	wantError(t, e.do(t, "GET", "/offline", nil, "Host", "evil.example"), 403, "forbidden")
+	wantError(t, e.do(t, "GET", "/offline", nil, "Origin", "https://evil.example"), 403, "forbidden")
+	wantStatus(t, e.do(t, "GET", "/offline", nil, "Origin", appOrigin), 200)
+}
+
+func TestOfflineURL(t *testing.T) {
+	t.Parallel()
+	e := setup(t, false, "")
+	if got := New(Options{}).OfflineURL("x", ""); got != "" {
+		t.Fatalf("before Start: %q", got)
+	}
+	u := e.srv.OfflineURL("Waiting for network & <b>more</b>", "ABCD-1234")
+	pu, err := url.Parse(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pu.Scheme+"://"+pu.Host != e.base || pu.Path != "/offline" {
+		t.Fatalf("url %q", u)
+	}
+	q, err := url.ParseQuery(pu.EscapedFragment())
+	if err != nil || q.Get("message") != "Waiting for network & <b>more</b>" || q.Get("code") != "ABCD-1234" {
+		t.Fatalf("fragment %q: %v", pu.Fragment, err)
+	}
+	if strings.Contains(e.srv.OfflineURL("hi", ""), "code=") {
+		t.Fatal("no code, no code parameter")
 	}
 }

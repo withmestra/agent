@@ -1,0 +1,18 @@
+# Mestra Agent: keeps the screen's app running and talks to the server.
+[Unit]
+Description=Mestra Agent
+Documentation=https://github.com/withmestra/agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The server address is only needed for the first pairing: MESTRA_AGENT_SERVER=https://... in this file.
+EnvironmentFile=-/etc/mestra-agent/agent.env
+ExecStart=/usr/local/bin/mestra-agent run --state /var/lib/mestra-agent
+# 130 is how the agent exits when it is stopped.
+SuccessExitStatus=130
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes

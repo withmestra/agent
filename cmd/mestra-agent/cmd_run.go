@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"runtime"
+	"sync/atomic"
+	"time"
+
+	"withmestra.com/agent/agent"
+	"withmestra.com/agent/appbundle"
+	"withmestra.com/agent/cache"
+	"withmestra.com/agent/client"
+	"withmestra.com/agent/device"
+	"withmestra.com/agent/devicekey"
+	"withmestra.com/agent/localapi"
+	"withmestra.com/agent/panelctl"
+	"withmestra.com/agent/platform/linux"
+	"withmestra.com/agent/state"
+	"withmestra.com/agent/store"
+)
+
+// serverEnv names the environment variable that gives the server address when --server is not used.
+const serverEnv = "MESTRA_AGENT_SERVER"
+
+// runEnv is what run takes from the machine it runs on. The real one is for Linux; tests replace it.
+type runEnv struct {
+	sleep agent.Sleeper
+	now   func() time.Time
+	// newOps makes the machine operations. panel is the display panel control; deviceID returns the id the
+	// device has at the moment.
+	newOps func(d *state.Dir, panel *panelctl.Control, deviceID func() string) device.Ops
+	// newKiosk makes the browser. srv is the local server, which serves the status page.
+	newKiosk func(d *state.Dir, srv *localapi.Server) agent.Kiosk
+}
+
+func linuxEnv() runEnv {
+	return runEnv{
+		sleep: agent.RealSleep,
+		now:   time.Now,
+		newOps: func(d *state.Dir, panel *panelctl.Control, deviceID func() string) device.Ops {
+			return linux.NewOps(linux.OpsConfig{State: d, Panel: panel, DeviceID: deviceID, AgentVersion: agent.Version})
+		},
+		newKiosk: func(d *state.Dir, srv *localapi.Server) agent.Kiosk {
+			return linux.NewKiosk(linux.KioskConfig{State: d, Offline: func(msg string) string { return srv.OfflineURL(msg, "") }})
+		},
+	}
+}
+
+// runRun is the run command: the agent itself. It pairs the device if it is not paired yet (the pairing code is
+// shown on the screen), then runs until it is stopped. If the server removes the device it pairs again.
+func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env runEnv) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	server := fs.String("server", os.Getenv(serverEnv), "server URL (https); only needed until the device is paired (default $"+serverEnv+")")
+	dir := fs.String("state", defaultStateDir, "state directory")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: mestra-agent run [--server https://…] [--state DIR]")
+		return 2
+	}
+	d, err := state.Open(*dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
+		return 1
+	}
+
+	var deviceID atomic.Value
+	deviceID.Store("")
+	panel := panelctl.NewIdle()
+	defer panel.Close()
+	ops := env.newOps(d, panel, func() string { return deviceID.Load().(string) })
+
+	httpClient := http.DefaultClient // honours HTTPS_PROXY and NO_PROXY
+	bundles, err := appbundle.NewStore(d, httpClient)
+	var media *cache.Cache
+	if err == nil {
+		media, err = cache.New(d, httpClient, 0)
+	}
+	var kv *store.Store
+	if err == nil {
+		kv, err = store.New(d)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
+		return 1
+	}
+	local := localapi.New(localapi.Options{Bundle: bundles, Cache: media, Store: kv, Ops: ops, Panel: panel, Now: env.now})
+	if _, err := local.Start(ctx); err != nil {
+		fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
+		return 1
+	}
+	kiosk := env.newKiosk(d, local)
+
+	say := func(message, code string) {
+		if u := local.OfflineURL(message, code); u != "" {
+			if err := kiosk.Show(ctx, u); err != nil && ctx.Err() == nil {
+				fmt.Fprintf(stderr, "mestra-agent: show the status page: %v\n", err)
+			}
+		}
+	}
+
+	for {
+		p, paired, err := agent.LoadPairing(d)
+		if err != nil {
+			fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
+			return 1
+		}
+		if !paired {
+			if *server == "" {
+				say("This device is not set up: it has no server address", "")
+				fmt.Fprintf(stderr, "mestra-agent: this device is not paired; give the server with --server or $%s\n", serverEnv)
+				return 2
+			}
+			say("Waiting for network", "")
+			show := func(code string) {
+				fmt.Fprintf(stdout, "Pairing code: %s\nEnter it on the server to claim this device.\n", code)
+				say("Enter this code on the server to claim this screen", code)
+			}
+			switch err := agent.PairNew(ctx, *server, show, d, env.sleep, env.now); {
+			case err == nil:
+				say("Paired. Waiting for the server's settings", "")
+			case ctx.Err() != nil:
+				return 130
+			default:
+				say("Pairing failed: "+err.Error(), "")
+				fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
+				return 1
+			}
+			continue
+		}
+		*server = p.ServerURL // a device that is removed pairs again with the same server
+		deviceID.Store(p.DeviceID)
+
+		key, err := devicekey.LoadOrCreate(d)
+		if err != nil {
+			fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
+			return 1
+		}
+		a, err := agent.New(agent.Options{
+			Client:  client.New(p.ServerURL, key, p.DeviceID, env.now),
+			State:   d,
+			Bundles: bundles,
+			Cache:   media,
+			Local:   local,
+			Ops:     ops,
+			Kiosk:   kiosk,
+			Panel:   panel,
+			Now:     env.now,
+			Sleep:   env.sleep,
+			Log:     stderr,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
+			return 1
+		}
+		switch err := a.Run(ctx); {
+		case ctx.Err() != nil:
+			return 130
+		case errors.Is(err, agent.ErrRemoved):
+			deviceID.Store("")
+			say("This screen was removed from the server", "")
+			fmt.Fprintln(stderr, "mestra-agent: the server removed this device; pairing again")
+		case errors.Is(err, agent.ErrNotPaired):
+			deviceID.Store("")
+		default:
+			fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
+			return 1
+		}
+	}
+}
+
+// runOnLinux runs the agent for real.
+func runOnLinux(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if runtime.GOOS != "linux" {
+		fmt.Fprintln(stderr, "mestra-agent: run is only available on Linux")
+		return 2
+	}
+	return runRun(ctx, args, stdout, stderr, linuxEnv())
+}
