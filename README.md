@@ -108,6 +108,35 @@ device key. Keep untrusted people and programs off the screen's machine. A URL a
 exposes its token to the network path; serve URL apps over `https`. See
 [docs/linux-install.md](docs/linux-install.md#what-the-device-trusts).
 
+## Testing a server
+
+To test a server that implements [PROTOCOL.md](PROTOCOL.md) against the real agent, run it headless. This
+works on any system, needs no display, browser or root, and runs the whole agent loop: pairing, config,
+heartbeats, commands and the local device API.
+
+```sh
+go run ./cmd/mestra-agent run --headless --server https://your-server --state /tmp/agent-state
+```
+
+It prints what a screen would show on standard output (its log goes to standard error):
+
+```text
+Pairing code: 482913
+Enter it on the server to claim this device.
+Showing: https://app.example.com/screen#mestra-agent=...
+```
+
+`Pairing code:` appears each time the agent starts pairing (the first time, and again after the server removes
+the device); `Showing:` appears for every page the browser would be pointed at, including the agent's own status
+page and again after a `restart_app` command. A script can wait for these lines. The address of an app carries
+the device API's token in its fragment, so treat the output as a secret.
+
+The machine is simulated: a volume or display power command is recorded and reported done, `reboot` is reported
+done and nothing restarts, and `screenshot` uploads a 64 by 36 PNG made in code. There is no self-update (no
+release keys are compiled in). The state directory and the log file are real, so use a fresh `--state` for a
+fresh device; delete the directory to pair again as a new one. Only `--headless` skips the
+Linux requirement of `run`.
+
 ## Platforms
 
 - **Linux** (amd64 and arm64): works now. A `.deb` installs it; see [docs/linux-install.md](docs/linux-install.md).

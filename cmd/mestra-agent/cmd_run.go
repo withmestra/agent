@@ -92,7 +92,7 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 		return 2
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: mestra-agent run [--server https://…] [--state DIR]")
+		fmt.Fprintln(stderr, "usage: mestra-agent run [--headless] [--server https://…] [--state DIR]")
 		return 2
 	}
 	d, err := state.Open(*dir)
@@ -237,13 +237,4 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 			return 1
 		}
 	}
-}
-
-// runOnLinux runs the agent for real.
-func runOnLinux(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if runtime.GOOS != "linux" {
-		fmt.Fprintln(stderr, "mestra-agent: run is only available on Linux")
-		return 2
-	}
-	return runRun(ctx, args, stdout, stderr, linuxEnv())
 }
