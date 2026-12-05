@@ -305,6 +305,8 @@ func (r *loopRig) newAgent(mod ...func(*Options)) *Agent {
 		Now:        r.clock.Now,
 		DiskFreeMB: func() (int64, error) { return 4321, nil },
 		BootTime:   func() (int64, error) { return epoch.Add(-time.Hour).Unix(), nil },
+		// The watchdog stays out of the way of tests about other things: its checks are due far apart.
+		WatchEvery: 1000 * time.Hour,
 	}
 	for _, m := range mod {
 		m(&o)
@@ -640,15 +642,15 @@ func TestBundleBecomesGoodOnlyAfterStayingUp(t *testing.T) {
 	t.Parallel()
 	r := newLoopRig(t)
 	app := r.host.apps["a"]
-	r.set(app, protocol.Settings{})
-	a := r.newAgent(func(o *Options) { o.GoodAfterBeats = 3 })
-	// Round 1 shows the app; rounds 2 to 4 are the three beats it must be alive for.
-	expectCanceled(t, r.run(a, 3, func(n int) {
+	r.set(app, protocol.Settings{HeartbeatS: 30})
+	a := r.newAgent(func(o *Options) { o.WatchEvery = 30 * time.Second })
+	// Round 1 shows the app and the first check finds it running; it is good 10 minutes later, not before.
+	expectCanceled(t, r.run(a, 19, func(n int) {
 		if goodMarked(t, r, app) {
 			t.Errorf("marked good after %d rounds", n)
 		}
 	}))
-	expectCanceled(t, r.run(a, 2, nil))
+	expectCanceled(t, r.run(a, 3, nil))
 	if !goodMarked(t, r, app) {
 		t.Fatal("not marked good after staying up")
 	}
@@ -656,13 +658,16 @@ func TestBundleBecomesGoodOnlyAfterStayingUp(t *testing.T) {
 	// A bundle whose browser keeps dying is never marked good.
 	r2 := newLoopRig(t)
 	r2.kiosk.dead = true
-	r2.set(r2.host.apps["b"], protocol.Settings{})
-	expectCanceled(t, r2.run(r2.newAgent(func(o *Options) { o.GoodAfterBeats = 2 }), 8, nil))
+	r2.set(r2.host.apps["b"], protocol.Settings{HeartbeatS: 30})
+	expectCanceled(t, r2.run(r2.newAgent(func(o *Options) { o.WatchEvery = 30 * time.Second }), 30, nil))
 	if goodMarked(t, r2, r2.host.apps["b"]) {
 		t.Fatal("marked good while the app was dead")
 	}
 	if r2.status().App.Running {
 		t.Fatal("status says running")
+	}
+	if r2.kiosk.restarts == 0 || r2.status().App.Restarts1h == 0 {
+		t.Fatalf("the watchdog did not restart the dead app: %d restarts, status %d", r2.kiosk.restarts, r2.status().App.Restarts1h)
 	}
 }
 
@@ -670,10 +675,10 @@ func TestRollbackShowsTheLastGoodBundle(t *testing.T) {
 	t.Parallel()
 	r := newLoopRig(t)
 	r.set(r.host.apps["a"], protocol.Settings{})
-	a := r.newAgent(func(o *Options) { o.GoodAfterBeats = 1 })
+	a := r.newAgent()
 	expectCanceled(t, r.run(a, 4, nil))
-	if !goodMarked(t, r, r.host.apps["a"]) {
-		t.Fatal("first bundle not good")
+	if err := a.o.Bundles.MarkGood(r.host.apps["a"].SHA256); err != nil {
+		t.Fatal(err)
 	}
 	r.kiosk.dead = true // the new bundle never stays up, so it is never marked good
 	r.set(r.host.apps["b"], protocol.Settings{})
@@ -705,8 +710,11 @@ func TestRollbackWhileTheLoopRuns(t *testing.T) {
 	t.Parallel()
 	r := newLoopRig(t)
 	r.set(r.host.apps["a"], protocol.Settings{})
-	a := r.newAgent(func(o *Options) { o.GoodAfterBeats = 1 })
+	a := r.newAgent()
 	expectCanceled(t, r.run(a, 4, nil))
+	if err := a.o.Bundles.MarkGood(r.host.apps["a"].SHA256); err != nil {
+		t.Fatal(err)
+	}
 	r.kiosk.dead = true
 	r.set(r.host.apps["b"], protocol.Settings{})
 	done := make(chan struct{})

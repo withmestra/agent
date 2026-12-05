@@ -46,10 +46,7 @@ const (
 	// resyncEvery is how many heartbeats pass before the config is fetched again even though the server's
 	// config_etag matches. A conditional fetch is cheap, and it is how a removal that changes no etag is found.
 	resyncEvery = 10
-	// defaultGoodAfter is how many heartbeats in a row the app must be alive after it was shown before a
-	// bundle counts as good.
-	defaultGoodAfter = 3
-	seenMax          = 256
+	seenMax     = 256
 	// commandBudget is how long one round may spend running commands. Commands left over wait for the next
 	// round, so a run of slow commands cannot stop the heartbeats for long.
 	commandBudget = 5 * time.Minute
@@ -89,9 +86,8 @@ type Options struct {
 
 	// Log, when set, also receives the agent's log lines (the log file always does).
 	Log io.Writer
-	// GoodAfterBeats is how many heartbeats in a row a newly shown bundle must be alive before it is marked
-	// good. Default 3.
-	GoodAfterBeats int
+	// WatchEvery is the time between the watchdog's checks (see Watchdog). Default 30 seconds.
+	WatchEvery time.Duration
 	// DiskFreeMB reports free space for the status. Default: the file system holding the state directory.
 	DiskFreeMB func() (int64, error)
 	// BootTime reports when the machine booted, unix seconds. Default: the system's uptime, or the time the
@@ -112,7 +108,7 @@ type Agent struct {
 	// started is when Run began, the boot time on platforms that cannot report one.
 	started time.Time
 
-	// appMu guards the app fields below (want, haveWant, origin, settleSHA, settleLeft, rolledBack) and
+	// appMu guards the app fields below (want, haveWant, origin, rolledBack) and
 	// serialises showing an app: applyApp (on the loop's goroutine) and Rollback (the watchdog's). It is held
 	// across a bundle download, so it is kept apart from mu, which the status readers take.
 	appMu  sync.Mutex
@@ -135,9 +131,9 @@ type Agent struct {
 	want       protocol.App
 	haveWant   bool
 	origin     string // the app origin handed to the local server
-	settleSHA  string // the bundle waiting to be marked good
-	settleLeft int
 	nextBeat   time.Time
+	dog        *Watchdog
+	nextWatch  time.Time
 	wait       time.Duration
 	beats      int
 	unknown    bool
@@ -173,9 +169,6 @@ func New(o Options) (*Agent, error) {
 	if o.Sleep == nil {
 		o.Sleep = RealSleep
 	}
-	if o.GoodAfterBeats <= 0 {
-		o.GoodAfterBeats = defaultGoodAfter
-	}
 	if o.DiskFreeMB == nil {
 		dir := o.State.Path()
 		o.DiskFreeMB = func() (int64, error) { return diskFreeMB(dir) }
@@ -192,6 +185,12 @@ func New(o Options) (*Agent, error) {
 		o.BootTime = func() (int64, error) { return bootTime(a.now()) }
 		a.o.BootTime = o.BootTime
 	}
+	dog, err := NewWatchdog(WatchdogOptions{Kiosk: o.Kiosk, Bundles: a, Ops: o.Ops, State: o.State, Now: o.Now,
+		Every: o.WatchEvery, OnRestart: a.NoteRestart})
+	if err != nil {
+		return nil, err
+	}
+	a.dog = dog
 	return a, nil
 }
 
@@ -273,7 +272,6 @@ func (a *Agent) Rollback(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	a.rolledBack = a.want
-	a.settleSHA = ""
 	a.origin = ""
 	a.cancelInstallLocked() // an install of the bundle that was rolled back must not switch it back
 	a.o.Local.SetAppOrigin("")
@@ -287,6 +285,21 @@ func (a *Agent) Rollback(ctx context.Context) (bool, error) {
 	a.applied = back
 	a.mu.Unlock()
 	return true, nil
+}
+
+// MarkGood records that the bundle with this hash has run well, for the code that watches the app (the
+// watchdog is the only place that decides it). It does nothing when that bundle is no longer the one on screen:
+// a bundle that was replaced in the meantime has not earned it.
+func (a *Agent) MarkGood(sha string) error {
+	if a.o.Bundles == nil {
+		return errors.New("agent: no bundle store")
+	}
+	a.appMu.Lock()
+	defer a.appMu.Unlock()
+	if app := a.CurrentApp(); app.Kind != protocol.AppBundle || app.SHA256 != sha {
+		return nil
+	}
+	return a.o.Bundles.MarkGood(sha)
 }
 
 // idleHTML is shown when the config has no app.
@@ -345,6 +358,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.applyConfig(ctx, cfg)
 	}
 	a.applyApp(ctx)
+	a.nextWatch = a.now().Add(a.dog.Every())
 
 	for {
 		now := a.now()
@@ -355,6 +369,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		}
 		a.applyApp(ctx) // picks up an install that finished, and retries one that failed once its wait is over
+		a.watch(ctx)
 		a.applyVolume(ctx)
 		a.applySchedule(ctx)
 
@@ -363,6 +378,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.nextBeat = now.Add(a.wait) // the clock went back; do not wait out the difference
 		}
 		wake := a.nextBeat
+		if a.nextWatch.Sub(now) > a.dog.Every() {
+			a.nextWatch = now.Add(a.dog.Every()) // the clock went back
+		}
+		if a.nextWatch.Before(wake) {
+			wake = a.nextWatch
+		}
 		if t := a.sched.Next(now); !t.IsZero() && t.Before(wake) {
 			wake = t
 		}
@@ -383,6 +404,18 @@ func (a *Agent) Run(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+}
+
+// watch makes the watchdog's check when it is due.
+func (a *Agent) watch(ctx context.Context) {
+	now := a.now()
+	if now.Before(a.nextWatch) {
+		return
+	}
+	a.nextWatch = now.Add(a.dog.Every())
+	if err := a.dog.Tick(ctx); err != nil && ctx.Err() == nil {
+		a.log.Warn("watchdog", "error", err)
 	}
 }
 
@@ -432,7 +465,7 @@ func (a *Agent) beat(ctx context.Context) {
 	if a.fatal != nil {
 		return
 	}
-	a.reconcile(ctx, alive)
+	a.applyApp(ctx)
 
 	a.wait = a.interval()
 	if a.unknown {
@@ -519,29 +552,6 @@ func (a *Agent) applyConfig(ctx context.Context, cfg protocol.Config) {
 	a.appMu.Lock()
 	a.want, a.haveWant = cfg.App, true
 	a.appMu.Unlock()
-}
-
-// reconcile does what is pending: the app, and marking a new bundle good once it has stayed up for enough
-// heartbeats in a row.
-func (a *Agent) reconcile(ctx context.Context, alive bool) {
-	a.appMu.Lock()
-	defer a.appMu.Unlock()
-	if a.applyAppLocked(ctx) || a.settleSHA == "" {
-		return // a bundle shown just now has not been watched yet
-	}
-	if !alive {
-		a.settleLeft = a.o.GoodAfterBeats
-		return
-	}
-	a.settleLeft--
-	if a.settleLeft > 0 {
-		return
-	}
-	sha := a.settleSHA
-	a.settleSHA = ""
-	if err := a.o.Bundles.MarkGood(sha); err != nil {
-		a.log.Warn("could not mark the app good", "error", err)
-	}
 }
 
 // sameApp reports whether two configs name the app that is already on screen: a bundle is identified by its
@@ -736,11 +746,6 @@ func (a *Agent) applyAppLocked(ctx context.Context) (switched bool) {
 	a.mu.Unlock()
 	a.rolledBack = protocol.App{}
 	a.log.Info("showing app", "kind", app.Kind, "version", app.Version)
-	if app.Kind == protocol.AppBundle {
-		a.settleSHA, a.settleLeft = app.SHA256, a.o.GoodAfterBeats
-	} else {
-		a.settleSHA = ""
-	}
 	return true
 }
 

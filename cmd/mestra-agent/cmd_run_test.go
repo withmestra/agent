@@ -82,6 +82,8 @@ func testEnv(clock *fakeClock, sleep agent.Sleeper) (runEnv, *recordingKiosk) {
 	return runEnv{
 		sleep: sleep,
 		now:   clock.now,
+		// These tests count sleeps by heartbeat, so the watchdog's checks are due far apart.
+		watchEvery: 1000 * time.Hour,
 		newOps: func(*state.Dir, *panelctl.Control, func() string) device.Ops {
 			return device.NewFake()
 		},

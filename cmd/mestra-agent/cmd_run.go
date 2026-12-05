@@ -34,6 +34,8 @@ const serverEnv = "MESTRA_AGENT_SERVER"
 type runEnv struct {
 	sleep agent.Sleeper
 	now   func() time.Time
+	// watchEvery is the time between the watchdog's checks; zero is the agent's default.
+	watchEvery time.Duration
 	// newOps makes the machine operations. panel is the display panel control; deviceID returns the id the
 	// device has at the moment.
 	newOps func(d *state.Dir, panel *panelctl.Control, deviceID func() string) device.Ops
@@ -158,6 +160,8 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 			Now:     env.now,
 			Sleep:   env.sleep,
 			Log:     stderr,
+
+			WatchEvery: env.watchEvery,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
