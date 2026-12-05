@@ -182,6 +182,21 @@ func (d *Dir) WriteFile(name string, data []byte) error {
 	return syncDir(dir)
 }
 
+// Remove deletes the named file, if it exists, and flushes the directory so the removal survives a power cut.
+func (d *Dir) Remove(name string) error {
+	if !filepath.IsLocal(name) {
+		return fmt.Errorf("state: name %q is outside the state directory", name)
+	}
+	final := d.Path(name)
+	if err := os.Remove(final); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("state: remove %s: %w", name, err)
+	}
+	return syncDir(filepath.Dir(final))
+}
+
 // syncDir flushes the directory entry so the rename survives a power cut.
 // Windows cannot open a directory for this, so it is skipped there.
 func syncDir(dir string) error {

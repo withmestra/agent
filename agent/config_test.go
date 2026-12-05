@@ -438,3 +438,98 @@ func TestReset(t *testing.T) {
 }
 
 func epochNow() time.Time { return epoch }
+
+// writeStored puts a config signed by key into config.json as an earlier fetch would have.
+func writeStored(t *testing.T, d *state.Dir, key ed25519.PrivateKey, cfg protocol.Config) {
+	t.Helper()
+	env, err := protocol.SealConfig(key, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteJSON(ConfigFile, storedConfig{Envelope: env, ETag: `"old"`, Seq: cfg.Seq}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoredConfigOfAnotherPairingIsIgnored(t *testing.T) {
+	t.Parallel()
+	r := newSyncRig(t)
+	ctx := context.Background()
+	oldKey := newTestKey(t)
+	writeStored(t, r.dir, oldKey, protocol.Config{
+		DeviceID: "dev-old", Seq: 9, App: urlApp,
+		ServerKeys: []string{protocol.EncodePublicKey(oldKey.Public().(ed25519.PublicKey))},
+	})
+	before, _, _ := LoadPairing(r.dir)
+	if _, ok, err := LoadConfig(r.dir); ok || err != nil {
+		t.Fatalf("LoadConfig = %v, %v, want not found", ok, err)
+	}
+	r.set(t, urlApp) // seq 2
+	cfg, changed, err := r.s.Fetch(ctx)
+	if err != nil || !changed || cfg.Seq != 2 || cfg.DeviceID != r.id {
+		t.Fatalf("Fetch = %+v, %v, %v", cfg, changed, err)
+	}
+	after, _, _ := LoadPairing(r.dir)
+	if len(after.ServerKeys) != 1 || after.ServerKeys[0] != before.ServerKeys[0] {
+		t.Fatalf("pinned keys changed: %+v", after)
+	}
+	if got := r.stored(t); got.DeviceID != r.id || got.Seq != 2 {
+		t.Fatalf("stored = %+v", got)
+	}
+	if r.s.LastError() != "" {
+		t.Fatalf("LastError = %q", r.s.LastError())
+	}
+}
+
+func TestCorruptStoredConfigDoesNotBlockFetch(t *testing.T) {
+	t.Parallel()
+	r := newSyncRig(t)
+	if err := r.dir.WriteFile(ConfigFile, []byte("{not json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadConfig(r.dir); err == nil {
+		t.Fatal("LoadConfig accepted a corrupt file")
+	}
+	cfg, changed, err := r.s.Fetch(context.Background())
+	if err != nil || !changed || cfg.Seq != 1 {
+		t.Fatalf("Fetch = %+v, %v, %v", cfg, changed, err)
+	}
+	r.stored(t)
+}
+
+func TestFetchRefusesReplyWithoutETag(t *testing.T) {
+	t.Parallel()
+	r := newSyncRig(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		env, _ := protocol.SealConfig(r.srvKey, protocol.Config{DeviceID: r.id, Seq: 3, App: urlApp})
+		_ = json.NewEncoder(w).Encode(env)
+	}))
+	t.Cleanup(ts.Close)
+	s := NewSyncer(client.New(ts.URL, r.key, r.id, r.clock.Now), r.dir)
+	if _, changed, err := s.Fetch(context.Background()); err == nil || changed || s.LastError() == "" {
+		t.Fatalf("Fetch = %v, %v, LastError %q", changed, err, s.LastError())
+	}
+	if _, ok, _ := LoadConfig(r.dir); ok {
+		t.Fatal("stored a config with no ETag")
+	}
+}
+
+func TestNotModifiedKeepsLastError(t *testing.T) {
+	t.Parallel()
+	r := newSyncRig(t)
+	ctx := context.Background()
+	if _, _, err := r.s.Fetch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r.forge(t, r.srvKey, protocol.Config{DeviceID: r.id, Seq: 1, App: urlApp}) // refused: seq not above
+	if _, _, err := r.s.Fetch(ctx); err == nil {
+		t.Fatal("want a refusal")
+	}
+	r.forged.Store(nil)
+	if _, changed, err := r.s.Fetch(ctx); err != nil || changed { // the real server answers 304
+		t.Fatalf("Fetch = %v, %v", changed, err)
+	}
+	if r.s.LastError() == "" {
+		t.Fatal("a 304 cleared LastError")
+	}
+}

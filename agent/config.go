@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"sync"
 
@@ -61,9 +60,19 @@ func readStored(d *state.Dir) (sc storedConfig, cfg protocol.Config, ok bool, er
 
 // LoadConfig returns the last config the device accepted; ok is false when there is none yet. It reads local
 // files only, so a device that restarts with no network starts from it.
+//
+// A stored config that belongs to a different device than the pairing (left from an earlier pairing) counts as
+// none.
 func LoadConfig(d *state.Dir) (cfg protocol.Config, ok bool, err error) {
+	p, paired, err := LoadPairing(d)
+	if err != nil || !paired {
+		return protocol.Config{}, false, err
+	}
 	_, cfg, ok, err = readStored(d)
-	return cfg, ok, err
+	if err != nil || !ok || cfg.DeviceID != p.DeviceID {
+		return protocol.Config{}, false, err
+	}
+	return cfg, true, nil
 }
 
 // Reset forgets the pairing, the stored config and the device key, so the device starts over with a new
@@ -71,7 +80,7 @@ func LoadConfig(d *state.Dir) (cfg protocol.Config, ok bool, err error) {
 // missing.
 func Reset(d *state.Dir) error {
 	for _, name := range []string{PairingFile, ConfigFile, deviceKeyFile} {
-		if err := os.Remove(d.Path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := d.Remove(name); err != nil {
 			return fmt.Errorf("agent: reset: %w", err)
 		}
 	}
@@ -145,9 +154,17 @@ func (s *Syncer) Fetch(ctx context.Context) (cfg protocol.Config, changed bool, 
 	if !ok {
 		return cfg, false, ErrNotPaired
 	}
-	stored, cfg, have, err := readStored(s.d)
-	if err != nil {
-		return protocol.Config{}, false, err
+	stored, cfg, have, rerr := readStored(s.d)
+	switch {
+	case rerr != nil:
+		// A damaged file must not stop the device syncing: treat it as missing; the next accepted config
+		// replaces it.
+		s.setLastError(rerr.Error())
+		stored, cfg, have = storedConfig{}, protocol.Config{}, false
+	case have && cfg.DeviceID != pairing.DeviceID:
+		// Left over from an earlier pairing: no floor, no keys to adopt, never returned.
+		s.setLastError(fmt.Sprintf("ignoring the stored %s: it is for another device", ConfigFile))
+		stored, cfg, have = storedConfig{}, protocol.Config{}, false
 	}
 	if have && cfg.ServerKeys != nil && !slices.Equal(cfg.ServerKeys, pairing.ServerKeys) {
 		pairing.ServerKeys = slices.Clone(cfg.ServerKeys)
@@ -169,7 +186,7 @@ func (s *Syncer) Fetch(ctx context.Context) (cfg protocol.Config, changed bool, 
 	}
 	switch {
 	case rep.NotModified:
-		s.setLastError("")
+		// Unsigned, so it says nothing about the last refusal: LastError stays as it was.
 		return cfg, false, nil
 	case rep.Removed:
 		id, err := protocol.OpenRemoval(rep.Envelope, keys)
@@ -182,6 +199,9 @@ func (s *Syncer) Fetch(ctx context.Context) (cfg protocol.Config, changed bool, 
 		return cfg, false, ErrRemoved
 	}
 
+	if rep.ETag == "" {
+		return cfg, false, s.refuse(errors.New("config refused: the reply has no ETag"))
+	}
 	var next protocol.Config
 	if err := protocol.OpenConfig(rep.Envelope, keys, &next); err != nil {
 		return cfg, false, s.refuse(fmt.Errorf("config refused: %w", err))
