@@ -156,6 +156,23 @@ func (d *devTools) responsive(ctx context.Context) error {
 	return nil
 }
 
+// documentURL returns the address of the document the page shows, as the page itself sees it.
+func (d *devTools) documentURL(ctx context.Context) (string, error) {
+	res, err := d.call(ctx, "Runtime.evaluate", map[string]any{"expression": "location.href", "returnByValue": true})
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Result struct {
+			Value string `json:"value"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(res, &out); err != nil {
+		return "", fmt.Errorf("linux: DevTools evaluate: %w", err)
+	}
+	return out.Result.Value, nil
+}
+
 // screenshot returns the page as a PNG.
 func (d *devTools) screenshot(ctx context.Context) ([]byte, error) {
 	res, err := d.call(ctx, "Page.captureScreenshot", map[string]any{"format": "png"})

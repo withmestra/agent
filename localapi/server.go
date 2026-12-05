@@ -57,6 +57,11 @@ type Options struct {
 	AppOrigin string
 	// Now is the clock for GET /api/v1/time. Default time.Now.
 	Now func() time.Time
+	// PortFile, when set, keeps the server's port across runs: Start listens on the port it names and writes the
+	// port it got there. A bundle app's origin includes the port, so the browser storage of the app (and its
+	// permissions) stays the same from one run to the next. Another port is picked only when the saved one is
+	// taken.
+	PortFile string
 	// SystemZone names the zone the device is using when no zone has been configured with SetTimeZone. Default:
 	// the zone of Now's location, the TZ variable, or /etc/localtime. It returns "" when it cannot tell.
 	SystemZone func() string
@@ -182,15 +187,16 @@ func (s *Server) SetAppOrigin(origin string) {
 	s.appOrigin = normalizeOrigin(origin)
 }
 
-// Start listens on 127.0.0.1 on a free port and serves until ctx ends. It returns the base URL
-// (http://127.0.0.1:<port>). The token is replaced by a new one.
+// Start listens on 127.0.0.1 and serves until ctx ends: on the port saved in PortFile when it is free, otherwise
+// on a free port, which it saves. It returns the base URL (http://127.0.0.1:<port>). The token is replaced by a
+// new one.
 func (s *Server) Start(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	if s.started {
 		s.mu.Unlock()
 		return "", errors.New("localapi: already started")
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := s.listen()
 	if err != nil {
 		s.mu.Unlock()
 		return "", fmt.Errorf("localapi: %w", err)
@@ -379,4 +385,29 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+// listen opens the listener on the saved port, or on a free one that is then saved. A port that cannot be saved
+// only costs the next run its browser storage, so that error is not returned.
+func (s *Server) listen() (net.Listener, error) {
+	if s.opts.PortFile == "" {
+		return net.Listen("tcp", "127.0.0.1:0")
+	}
+	if b, err := os.ReadFile(s.opts.PortFile); err == nil {
+		if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && p > 0 && p < 65536 {
+			if ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p))); err == nil {
+				return ln, nil
+			}
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	tmp := s.opts.PortFile + ".tmp"
+	if os.WriteFile(tmp, []byte(port+"\n"), 0o600) == nil {
+		os.Rename(tmp, s.opts.PortFile)
+	}
+	return ln, nil
 }

@@ -171,7 +171,7 @@ func (o *ops) Volume(ctx context.Context) (int, error) {
 		}
 		return min(100, int(math.Round(f*100))), nil
 	case o.has("amixer"):
-		out, err := o.run(ctx, "amixer", "-M", "sget", "Master")
+		out, err := o.asKiosk(ctx, nil, "amixer", "-M", "sget", "Master")
 		if err != nil {
 			return 0, err
 		}
@@ -194,7 +194,7 @@ func (o *ops) SetVolume(ctx context.Context, level int) error {
 		_, err := o.asKiosk(ctx, nil, "wpctl", "set-volume", defaultSink, strconv.Itoa(level)+"%")
 		return err
 	case o.has("amixer"):
-		_, err := o.run(ctx, "amixer", "-M", "sset", "Master", strconv.Itoa(level)+"%")
+		_, err := o.asKiosk(ctx, nil, "amixer", "-M", "sset", "Master", strconv.Itoa(level)+"%")
 		return err
 	}
 	return device.ErrUnsupported

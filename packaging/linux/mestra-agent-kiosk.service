@@ -4,6 +4,8 @@ Description=Mestra Agent kiosk browser
 Documentation=https://github.com/withmestra/agent
 After=systemd-user-sessions.service getty@tty1.service
 Conflicts=getty@tty1.service
+# The agent decides when the browser has failed too often, so systemd never stops restarting it.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -20,6 +22,8 @@ UtmpIdentifier=tty1
 UtmpMode=user
 # A screen with no keyboard or mouse still starts.
 Environment=WLR_LIBINPUT_NO_DEVICES=1
+# A proxy set for the agent (HTTPS_PROXY, NO_PROXY in this file) applies to the browser too.
+EnvironmentFile=-/etc/mestra-agent/agent.env
 LoadCredential=kiosk-url:/var/lib/mestra-agent/kiosk-url
 LoadCredential=devtools-port:/var/lib/mestra-agent/devtools-port
 StateDirectory=mestra-agent-kiosk

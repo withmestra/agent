@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"withmestra.com/agent/state"
@@ -85,6 +86,8 @@ type fakeDevTools struct {
 	Respond func(c *srvWS, id int, method string)
 	// ScreenshotPNG is what Page.captureScreenshot returns.
 	ScreenshotPNG []byte
+	// HRef is what the page answers for location.href; default about:blank.
+	HRef atomic.Pointer[string]
 
 	mu      sync.Mutex
 	methods []string
@@ -121,9 +124,21 @@ func newFakeDevTools(t *testing.T) *fakeDevTools {
 			var req struct {
 				ID     int    `json:"id"`
 				Method string `json:"method"`
+				Params struct {
+					Expression string `json:"expression"`
+				} `json:"params"`
 			}
 			if json.Unmarshal(msg, &req) != nil {
 				return
+			}
+			if req.Method == "Runtime.evaluate" && req.Params.Expression == "location.href" {
+				f.Seen <- "location.href"
+				href := "about:blank"
+				if h := f.HRef.Load(); h != nil {
+					href = *h
+				}
+				ws.reply(req.ID, map[string]any{"result": map[string]any{"type": "string", "value": href}})
+				continue
 			}
 			f.mu.Lock()
 			f.methods = append(f.methods, req.Method)

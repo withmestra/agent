@@ -121,6 +121,12 @@ Body `{"url": "https://..."}` (http or https). Downloads the file into the cache
 cancel. Asking again for a cached URL answers at once. The cache has a size limit and evicts the file used
 least recently when it needs room, so a file listed earlier can later be gone: a request for it is a clean 404.
 
+The agent fetches the file itself, so it refuses addresses on the device or link-local ones: a URL whose host is,
+or resolves to, a loopback (`127.0.0.1`, `::1`, `localhost`), unspecified (`0.0.0.0`) or link-local
+(`169.254.x.x`, `fe80::`) address, or that redirects to one, fails with `502 download_failed`. Addresses on the
+local network (`10.x`, `192.168.x`, `172.16-31.x`, `fd00::/8`) are allowed: media servers often live there. A
+proxy set with `HTTPS_PROXY` is used as configured.
+
 ### `DELETE /cache/{id}`
 
 `204`, whether or not the entry existed. A malformed id is `400`.
@@ -172,6 +178,12 @@ A small key-value store on the device, for the app's own settings. A key is 1 to
 returned as-is; `GET` answers `application/octet-stream`). The whole store holds at most 5 MiB. `PUT` answers
 `204`; `GET` of a missing key is `404`; `DELETE` is `204` whether or not the key existed. Values survive
 restarts and reboots.
+
+**Durable storage is `/store` and `/cache`.** They are kept by the agent, survive restarts, reboots and agent
+updates, and are erased only when the device is reset or removed from its server. The browser's own storage
+(`localStorage`, IndexedDB, cookies) also persists, but it belongs to the page's origin: a bundle app's origin is
+`http://127.0.0.1:<port>`, and the agent keeps the same port across restarts, re-picking it only when another
+program has taken it, so do not rely on browser storage for anything the app cannot rebuild.
 
 ## Serving the app
 

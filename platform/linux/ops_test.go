@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os/exec"
 	"reflect"
+	"slices"
 	"testing"
 
 	"withmestra.com/agent/device"
@@ -129,7 +130,7 @@ func TestVolumeFallsBackToAmixer(t *testing.T) {
 	t.Parallel()
 	o, r := opsWith(OpsConfig{LookPath: has("amixer")})
 	r.answer = func(c call) ([]byte, error) {
-		if c.Args[1] == "sget" {
+		if slices.Contains(c.Args, "sget") {
 			return []byte("Simple mixer control 'Master',0\n  Front Left: Playback 30 [60%] [on]\n  Front Right: Playback 30 [60%] [on]\n"), nil
 		}
 		return nil, nil
@@ -141,7 +142,9 @@ func TestVolumeFallsBackToAmixer(t *testing.T) {
 	if err != nil || got != 60 {
 		t.Fatalf("Volume = %d, %v", got, err)
 	}
-	want := []string{"amixer -M sset Master 75%", "amixer -M sget Master"}
+	// amixer runs as the kiosk user too, so it reaches the same sound setup as the browser.
+	pre := "runuser -u mestra-kiosk -- env XDG_RUNTIME_DIR=/run/user/1001 "
+	want := []string{pre + "amixer -M sset Master 75%", pre + "amixer -M sget Master"}
 	if !reflect.DeepEqual(r.all(), want) {
 		t.Fatalf("commands %q, want %q", r.all(), want)
 	}

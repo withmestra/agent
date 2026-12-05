@@ -50,12 +50,20 @@ These check the parts of the units that were written without hardware.
 - [ ] **Bundle app.** Set the app to the demo app zipped as a bundle (see `demoapp/README.md`). It downloads,
       installs and shows from `http://127.0.0.1:<port>/app/`. Every call on the demo page succeeds or
       answers `unsupported` with a clear message.
+- [ ] **URL app on another server calls the device API.** Serve the demo app from another machine on the
+      network (a non-loopback `https` origin) and set it as the URL app. Every call on the demo page reaches the
+      agent: none fails with a network or "local network access" error in the browser log. Check that
+      `/etc/chromium/policies/managed/mestra-agent.json` names that origin and that `chrome://policy` (open it
+      in a desktop Chromium on the same machine, or read the browser log) shows the policy loaded. Switch to a
+      bundle app: the file is removed.
 - [ ] Switching between a URL app and a bundle app, and to a new bundle version, works without a reboot.
 
 ## Network
 
-- [ ] **Offline at boot.** Boot with the cable out: the screen shows the status page, not a browser error.
-      Plug it in: the app appears within about 15 seconds.
+- [ ] **Offline at boot.** Boot with the cable out. A bundle app plays. A URL app is opened anyway: if it
+      loads (from a service worker or cache) it stays; if the browser cannot load it, the status page replaces
+      the browser's error page within about 15 seconds. Plug the cable in: the app appears within about
+      15 seconds.
 - [ ] **Cable pulled for 10 minutes while the app runs.** A bundle app keeps playing, a URL app shows what it
       can. The agent does not restart the browser or reboot. After the cable is back the heartbeat resumes and
       the server shows the device online.

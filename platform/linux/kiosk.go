@@ -5,6 +5,7 @@ package linux
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -41,6 +42,13 @@ const (
 	defaultAliveTimeout = 5 * time.Second
 	defaultRetryEvery   = 15 * time.Second
 	waitingMessage      = "Waiting for network"
+	// devToolsRepick is how many checks in a row may find nothing listening on the DevTools port, while the
+	// browser unit is active, before the port is given up (another program may hold it) and a new one is
+	// picked at the next start.
+	devToolsRepick = 4
+	// DefaultPolicyFile is where Debian's and Raspberry Pi OS's Chromium read managed policies. The agent writes
+	// the Local Network Access exception for the configured app's origin there.
+	DefaultPolicyFile = "/etc/chromium/policies/managed/mestra-agent.json"
 )
 
 // KioskConfig configures a Kiosk. State is required; the other fields have working defaults.
@@ -56,6 +64,11 @@ type KioskConfig struct {
 	// ProfileDir is the browser's profile directory, which ResetProfile empties. Default: chromium in
 	// DefaultUnitConfig's KioskStateDir.
 	ProfileDir string
+	// PolicyFile, when set, is a Chromium managed policy file the kiosk keeps naming the origin of the page it
+	// shows when that page is on another server, so the page may call the agent's device API on 127.0.0.1
+	// under Chromium's Local Network Access rules. It is removed while the page is the agent's own. Empty
+	// writes no policy. The agent uses DefaultPolicyFile.
+	PolicyFile string
 	// Runner runs systemctl. Default ExecRunner.
 	Runner Runner
 	// Probe checks that the server of a page can be reached; an error means it cannot. Default: an HTTP GET
@@ -75,17 +88,22 @@ type KioskConfig struct {
 
 // Kiosk shows pages full screen in the browser unit. It implements the agent's Kiosk interface.
 //
-// A page on another server is only opened when that server can be reached. Until it can, the screen shows the
-// agent's built-in status page, and the kiosk checks again every RetryEvery and opens the page as soon as the
-// server answers.
+// A page on another server is always opened, even when the network seems to be down: the server may still be
+// reachable, and the page may have a service worker that works offline. The kiosk then watches the browser
+// every RetryEvery: if the navigation failed (the browser shows its own error page), it shows the agent's
+// built-in status page instead, checks the page's server every RetryEvery, and opens the page again as soon as
+// the server answers.
 type Kiosk struct {
 	cfg KioskConfig
 	dt  *devTools
 
 	mu     sync.Mutex
 	want   string             // the page the agent asked for
-	cancel context.CancelFunc // ends the wait for the network, if one is running
-	gen    int                // counts Shows and Stops, so a stale wait does nothing
+	cancel context.CancelFunc // ends the watch of the page, if one is running
+	gen    int                // counts Shows and Stops, so a stale watch does nothing
+
+	dtMu    sync.Mutex
+	dtFails int // checks in a row that found nothing listening on the DevTools port
 }
 
 // NewKiosk returns a Kiosk for cfg.
@@ -236,20 +254,70 @@ func (k *Kiosk) Restart(ctx context.Context) error {
 func (k *Kiosk) showLocked(ctx context.Context, page string) error {
 	k.stopWaitLocked()
 	k.want = page
-	shown := page
-	if k.cfg.Offline != nil && needsNetwork(page) {
-		if err := k.cfg.Probe(ctx, page); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if off := k.cfg.Offline(waitingMessage); off != "" {
-				k.cfg.Log.Info("the app's server cannot be reached; showing the status page", "error", err)
-				shown = off
-				k.startWaitLocked(page)
-			}
-		}
+	if err := k.writePolicy(page); err != nil {
+		k.cfg.Log.Warn("could not write the browser policy", "error", err)
 	}
-	return k.launchLocked(ctx, shown)
+	if err := k.launchLocked(ctx, page); err != nil {
+		return err
+	}
+	if k.cfg.Offline != nil && needsNetwork(page) {
+		k.startWatchLocked(page)
+	}
+	return nil
+}
+
+// writePolicy keeps the managed policy file naming the origin of page when it is on another server, and removes
+// it otherwise. Chromium reads it when it starts, which the launch that follows does.
+func (k *Kiosk) writePolicy(page string) error {
+	if k.cfg.PolicyFile == "" {
+		return nil
+	}
+	if !needsNetwork(page) {
+		if err := os.Remove(k.cfg.PolicyFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	origin, err := pageOrigin(page)
+	if err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(map[string][]string{
+		"LocalNetworkAccessAllowedForUrls": {origin}, // Chromium 139 and later
+		"LoopbackNetworkAllowedForUrls":    {origin}, // Chromium 146 and later, which splits loopback out
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(k.cfg.PolicyFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".mestra-agent-policy-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(append(b, '\n'))
+	if err == nil {
+		err = tmp.Chmod(0o644)
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), k.cfg.PolicyFile)
+}
+
+// pageOrigin is scheme://host[:port] of an http(s) page.
+func pageOrigin(page string) (string, error) {
+	u, err := url.Parse(page)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("linux: %q has no http(s) origin", page)
+	}
+	return u.Scheme + "://" + u.Host, nil
 }
 
 // launchLocked makes the browser unit open page.
@@ -290,33 +358,69 @@ func (k *Kiosk) stopWaitLocked() {
 	}
 }
 
-// startWaitLocked starts probing for page's server in the background; when it answers, the page replaces the
-// status page.
-func (k *Kiosk) startWaitLocked(page string) {
+// startWatchLocked watches page, which is on another server, in the background until another page is shown or
+// the browser is stopped. Every RetryEvery it asks the browser where it is: when the navigation failed, the
+// status page replaces the browser's error page; while the status page is up, it checks the page's server, and
+// opens the page again once the server answers.
+func (k *Kiosk) startWatchLocked(page string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	k.cancel = cancel
 	gen := k.gen
+	// relaunch shows what, unless another page was asked for meanwhile; it reports false when the watch is over.
+	relaunch := func(what, why string) (ok, current bool) {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		if k.gen != gen {
+			return false, false
+		}
+		k.cfg.Log.Info(why)
+		if err := k.launchLocked(ctx, what); err != nil {
+			k.cfg.Log.Warn("could not switch the page", "error", err)
+			return false, true
+		}
+		return true, true
+	}
 	go func() {
+		onStatus := false
 		for {
 			if err := k.cfg.Sleep(ctx, k.cfg.RetryEvery); err != nil {
 				return
 			}
+			if !onStatus {
+				if !k.navigationFailed(ctx) {
+					continue
+				}
+				off := k.cfg.Offline(waitingMessage)
+				if off == "" {
+					continue
+				}
+				ok, current := relaunch(off, "the app could not be loaded; showing the status page")
+				if !current {
+					return
+				}
+				onStatus = ok
+				continue
+			}
 			if k.cfg.Probe(ctx, page) != nil {
 				continue
 			}
-			k.mu.Lock()
-			defer k.mu.Unlock()
-			if k.gen != gen {
-				return // another page was asked for while the probe ran
+			ok, current := relaunch(page, "the app's server can be reached; showing the app")
+			if !current {
+				return
 			}
-			k.cancel = nil
-			k.cfg.Log.Info("the app's server can be reached; showing the app")
-			if err := k.launchLocked(ctx, page); err != nil {
-				k.cfg.Log.Warn("could not show the app", "error", err)
-			}
-			return
+			onStatus = !ok
 		}
 	}()
+}
+
+// navigationFailed reports whether the browser is showing its own error page instead of the page: Chromium
+// puts a page whose navigation failed at a chrome-error:// address. A browser that cannot be asked counts as
+// not failed; the watchdog deals with a browser that is not running.
+func (k *Kiosk) navigationFailed(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, k.cfg.AliveTimeout)
+	defer cancel()
+	u, err := k.dt.documentURL(ctx)
+	return err == nil && strings.HasPrefix(u, "chrome-error:")
 }
 
 // Alive reports whether the browser unit is running and its page runs scripts: DevTools must answer a
@@ -332,7 +436,32 @@ func (k *Kiosk) Alive(ctx context.Context) (bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, k.cfg.AliveTimeout)
 	defer cancel()
-	return k.dt.responsive(ctx) == nil, nil
+	err = k.dt.responsive(ctx)
+	k.noteDevTools(err)
+	return err == nil, nil
+}
+
+// noteDevTools counts checks in a row that found nothing listening on the DevTools port. After devToolsRepick
+// of them the saved port is dropped, so the next start of the browser picks a free one: another program may
+// have taken the port, and the browser cannot then open DevTools on it.
+func (k *Kiosk) noteDevTools(err error) {
+	var op *net.OpError
+	refused := err != nil && errors.As(err, &op) && op.Op == "dial"
+	k.dtMu.Lock()
+	defer k.dtMu.Unlock()
+	if !refused {
+		k.dtFails = 0
+		return
+	}
+	k.dtFails++
+	if k.dtFails < devToolsRepick {
+		return
+	}
+	k.dtFails = 0
+	k.cfg.Log.Warn("nothing answers on the DevTools port; a new port is picked at the next browser start")
+	if err := k.cfg.State.Remove(devToolsPortFile); err != nil {
+		k.cfg.Log.Warn("could not drop the DevTools port", "error", err)
+	}
 }
 
 // ResetProfile stops the browser unit and empties the browser's profile directory: cookies, local storage,

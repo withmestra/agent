@@ -112,3 +112,22 @@ func TestSetupReplacesTheFileAndReportsAFailingCommand(t *testing.T) {
 		t.Fatalf("env file mode = %v", st.Mode().Perm())
 	}
 }
+
+// setup changes only the server line: a proxy and comments the operator put in the file stay.
+func TestSetupKeepsTheOtherLines(t *testing.T) {
+	t.Parallel()
+	env := filepath.Join(t.TempDir(), "agent.env")
+	old := "# site proxy\nHTTPS_PROXY=http://proxy.lan:3128\nMESTRA_AGENT_SERVER=https://old.example.com\nNO_PROXY=127.0.0.1,localhost\n"
+	if err := os.WriteFile(env, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var rec recorder
+	var out, errb bytes.Buffer
+	if code := runSetup([]string{"--server", "https://new.example.com", "--env-file", env}, &out, &errb, rec.run); code != 0 {
+		t.Fatalf("exit %d; stderr %s", code, errb.String())
+	}
+	want := "# site proxy\nHTTPS_PROXY=http://proxy.lan:3128\nNO_PROXY=127.0.0.1,localhost\nMESTRA_AGENT_SERVER=https://new.example.com\n"
+	if b, _ := os.ReadFile(env); string(b) != want {
+		t.Fatalf("env file\n got %q\nwant %q", b, want)
+	}
+}

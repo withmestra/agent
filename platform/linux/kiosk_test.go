@@ -5,11 +5,13 @@ package linux
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"image"
 	"image/png"
 	"math/rand/v2"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -351,8 +353,8 @@ func TestScreenshotFailures(t *testing.T) {
 	}
 }
 
-// Review focus: no network at boot. A page on another server is not opened until that server answers; the
-// status page is shown meanwhile, and replaced as soon as the server can be reached.
+// No network at boot. A page on another server is opened anyway; only when the browser shows its own error page
+// (the navigation failed) does the status page replace it, and the page comes back as soon as its server answers.
 
 type probeScript struct {
 	up    atomic.Bool
@@ -371,59 +373,74 @@ func offlineURL(msg string) string {
 	return "http://127.0.0.1:5000/offline#message=" + strings.ReplaceAll(msg, " ", "+")
 }
 
-func TestOfflinePageShownUntilTheAppServerAnswers(t *testing.T) {
+func TestAppIsOpenedOfflineAndTheStatusPageReplacesOnlyAFailedNavigation(t *testing.T) {
 	t.Parallel()
 	d := newState(t)
+	dt := newFakeDevTools(t)
 	var p probeScript
 	sleepCh := make(chan struct{})
-	exited := make(chan struct{})
 	sleep := func(ctx context.Context, _ time.Duration) error {
 		select {
 		case <-sleepCh:
 			return nil
 		case <-ctx.Done():
-			close(exited)
 			return ctx.Err()
 		}
 	}
 	restarted := make(chan call, 8)
 	k, r := kioskWith(t, KioskConfig{State: d, Offline: offlineURL, Probe: p.probe, Sleep: sleep,
-		FreePort: func() (int, error) { return 40123, nil }})
+		FreePort: func() (int, error) { return dt.port, nil }})
 	r.each = restarted
 	const app = "https://app.example.com/screen#mestra-agent=abc"
+	page := func() string { b, _ := os.ReadFile(d.Path("kiosk-url")); return string(b) }
 
+	// The network is down, but the app is opened: it may be reachable after all, or work offline.
 	if err := k.Show(t.Context(), app); err != nil {
 		t.Fatal(err)
 	}
 	<-restarted
-	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != offlineURL("Waiting for network") {
-		t.Fatalf("while the server is down the browser is on %q", got)
+	if page() != app {
+		t.Fatalf("the browser was pointed at %q, want the app", page())
+	}
+	if p.calls.Load() != 0 {
+		t.Fatal("probed before opening the app")
 	}
 
-	// Two rounds of waiting with the server still down: nothing changes. Each send returns only once the wait
-	// loop is back at its sleep, so the probe of the earlier round is done.
+	// The app loaded (from its service worker, say): the browser is on it, and nothing changes.
+	loaded := app
+	dt.HRef.Store(&loaded)
 	sleepCh <- struct{}{}
-	sleepCh <- struct{}{}
-	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != offlineURL("Waiting for network") {
-		t.Fatalf("browser moved to %q before the server answered", got)
-	}
-	if n := len(r.all()); n != 1 {
-		t.Fatalf("%d commands, want only the first restart", n)
+	sleepCh <- struct{}{} // returns once the first round's check is done
+	if page() != app || len(r.all()) != 1 {
+		t.Fatalf("browser moved to %q (%q) although the app loaded", page(), r.all())
 	}
 
+	// Now the navigation fails: the browser shows its error page. The status page replaces it.
+	failed := "chrome-error://chromewebdata/"
+	dt.HRef.Store(&failed)
+	sleepCh <- struct{}{}
+	<-restarted
+	if page() != offlineURL("Waiting for network") {
+		t.Fatalf("after a failed navigation the browser is on %q", page())
+	}
+
+	// While the server stays down the status page stays.
+	sleepCh <- struct{}{}
+	sleepCh <- struct{}{}
+	if page() != offlineURL("Waiting for network") || len(r.all()) != 2 {
+		t.Fatalf("browser moved to %q before the server answered (%q)", page(), r.all())
+	}
+
+	// The server answers: the app comes back, and the watch goes on.
 	p.up.Store(true)
+	dt.HRef.Store(&loaded)
 	sleepCh <- struct{}{}
-	<-restarted // the second restart is the app
-	if got, _ := os.ReadFile(d.Path("kiosk-url")); string(got) != app {
-		t.Fatalf("browser is on %q, want the app", got)
+	<-restarted
+	if page() != app {
+		t.Fatalf("browser is on %q, want the app", page())
 	}
-	// The wait is over: no further probing.
-	n := p.calls.Load()
 	if err := k.Stop(t.Context()); err != nil {
 		t.Fatal(err)
-	}
-	if p.calls.Load() != n {
-		t.Fatal("kept probing after the app was shown")
 	}
 }
 
@@ -554,5 +571,106 @@ func TestResetProfileStopsTheBrowserAndEmptiesItsProfile(t *testing.T) {
 	k2, _ := kioskWith(t, KioskConfig{ProfileDir: filepath.Join(t.TempDir(), "none")})
 	if err := k2.ResetProfile(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// When nothing listens on the DevTools port while the unit is active (another program took the port, so the
+// browser could not open DevTools there), the port is given up after a few checks and the next start picks a
+// new one.
+func TestDevToolsPortIsPickedAgainWhenNothingAnswersOnIt(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := l.Addr().(*net.TCPAddr).Port
+	l.Close() // nothing listens there now
+	dt := newFakeDevTools(t)
+	ports := []int{dead, dt.port}
+	picks := 0
+	d := newState(t)
+	k, _ := kioskWith(t, KioskConfig{State: d, FreePort: func() (int, error) { p := ports[picks]; picks++; return p, nil }})
+	if err := k.Show(t.Context(), "http://127.0.0.1:5000/"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range devToolsRepick {
+		if ok, err := k.Alive(t.Context()); ok || err != nil {
+			t.Fatalf("check %d: Alive = %v, %v", i, ok, err)
+		}
+		if _, err := os.Stat(d.Path("devtools-port")); (err == nil) != (i < devToolsRepick-1) {
+			t.Fatalf("check %d: port file present = %v", i, err == nil)
+		}
+	}
+	if err := k.Restart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if picks != 2 {
+		t.Fatalf("ports picked %d times, want 2", picks)
+	}
+	if ok, err := k.Alive(t.Context()); !ok || err != nil {
+		t.Fatalf("on the new port: Alive = %v, %v", ok, err)
+	}
+}
+
+// A browser that answers, even wrongly, is not a port problem: the count starts again.
+func TestDevToolsPortIsKeptWhileSomethingAnswers(t *testing.T) {
+	t.Parallel()
+	dt := newFakeDevTools(t)
+	dt.NoPage = true
+	d := newState(t)
+	k, _ := kioskWith(t, KioskConfig{State: d, FreePort: func() (int, error) { return dt.port, nil }})
+	k.Show(t.Context(), "http://127.0.0.1:5000/")
+	for range devToolsRepick * 2 {
+		k.Alive(t.Context())
+	}
+	if _, err := os.Stat(d.Path("devtools-port")); err != nil {
+		t.Fatalf("the port was dropped although DevTools answered: %v", err)
+	}
+}
+
+// The managed policy names the origin of an app on another server, so it may call the device API on loopback
+// under Chromium's Local Network Access rules, and goes away for the agent's own pages.
+func TestPolicyFileFollowsTheApp(t *testing.T) {
+	t.Parallel()
+	policy := filepath.Join(t.TempDir(), "policies", "managed", "mestra-agent.json")
+	k, _ := kioskWith(t, KioskConfig{PolicyFile: policy, FreePort: func() (int, error) { return 1, nil }})
+	if err := k.Show(t.Context(), "https://cms.example.com:8443/screen?x=1#mestra-agent=abc"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string][]string
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"https://cms.example.com:8443"}
+	if !reflect.DeepEqual(got["LocalNetworkAccessAllowedForUrls"], want) || !reflect.DeepEqual(got["LoopbackNetworkAllowedForUrls"], want) || len(got) != 2 {
+		t.Fatalf("policy %s", b)
+	}
+	if st, _ := os.Stat(policy); st.Mode().Perm() != 0o644 {
+		t.Fatalf("policy mode %v", st.Mode())
+	}
+	if strings.Contains(string(b), "abc") {
+		t.Fatal("the token reached the policy file")
+	}
+	if err := k.Show(t.Context(), "http://127.0.0.1:41873/app/index.html"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(policy); !os.IsNotExist(err) {
+		t.Fatalf("policy kept for a bundle app: %v", err)
+	}
+	// Without a policy file configured, nothing is written.
+	k2, _ := kioskWith(t, KioskConfig{FreePort: func() (int, error) { return 1, nil }})
+	if err := k2.Show(t.Context(), "https://cms.example.com/"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKioskUnitNeverAllowsOtherOriginsIntoDevTools(t *testing.T) {
+	t.Parallel()
+	if strings.Contains(KioskUnit(DefaultUnitConfig()), "remote-allow-origins") {
+		t.Fatal("the kiosk unit lets web pages connect to DevTools")
 	}
 }

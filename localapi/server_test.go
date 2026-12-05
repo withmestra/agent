@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1053,5 +1054,52 @@ func TestSystemZoneNeverLocal(t *testing.T) {
 	}
 	if got := systemZone(time.Now().In(time.FixedZone("X", 0))); got != "X" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// The port is kept across runs (a bundle app's browser storage belongs to an origin that includes it) and
+// another one is picked only when the saved one is taken.
+func TestPortIsKeptAcrossRuns(t *testing.T) {
+	t.Parallel()
+	portFile := filepath.Join(t.TempDir(), "local-port")
+	start := func() string {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		base, err := New(Options{Ops: device.NewFake(), PortFile: portFile}).Start(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimPrefix(base, "http://127.0.0.1:")
+	}
+	saved := func() string { b, _ := os.ReadFile(portFile); return strings.TrimSpace(string(b)) }
+
+	// No saved port: a free one is picked and saved.
+	first := start()
+	if saved() != first {
+		t.Fatalf("saved %q, listening on %s", saved(), first)
+	}
+
+	// A free saved port is used again.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+	l.Close()
+	os.WriteFile(portFile, []byte(free+"\n"), 0o600)
+	if got := start(); got != free {
+		t.Fatalf("listening on %s, want the saved %s", got, free)
+	}
+
+	// The saved port is taken (by the run above, still serving): another is picked and saved.
+	if got := start(); got == free || saved() != got {
+		t.Fatalf("listening on %s with %s taken; saved %q", got, free, saved())
+	}
+
+	// A file that does not name a port is ignored.
+	os.WriteFile(portFile, []byte("not a port"), 0o600)
+	if got := start(); saved() != got {
+		t.Fatalf("saved %q, listening on %s", saved(), got)
 	}
 }

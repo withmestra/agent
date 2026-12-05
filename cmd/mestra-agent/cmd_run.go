@@ -74,7 +74,8 @@ func linuxEnv() runEnv {
 			return linux.NewOps(linux.OpsConfig{State: d, Panel: panel, DeviceID: deviceID, AgentVersion: agent.Version})
 		},
 		newKiosk: func(d *state.Dir, srv *localapi.Server) agent.Kiosk {
-			return linux.NewKiosk(linux.KioskConfig{State: d, Offline: func(msg string) string { return srv.OfflineURL(msg, "") }})
+			return linux.NewKiosk(linux.KioskConfig{State: d, Offline: func(msg string) string { return srv.OfflineURL(msg, "") },
+				PolicyFile: linux.DefaultPolicyFile})
 		},
 		newUpdater: realUpdater,
 	}
@@ -121,7 +122,8 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 		fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
 		return 1
 	}
-	local := localapi.New(localapi.Options{Bundle: bundles, Cache: media, Store: kv, Ops: ops, Panel: panel, Now: env.now})
+	local := localapi.New(localapi.Options{Bundle: bundles, Cache: media, Store: kv, Ops: ops, Panel: panel, Now: env.now,
+		PortFile: d.Path("local-port")})
 	if _, err := local.Start(ctx); err != nil {
 		fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
 		return 1

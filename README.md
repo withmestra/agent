@@ -100,6 +100,14 @@ back to the previous version after three starts. A new version that is only offl
 it waits for the network. A config the server sends that the new version refuses during its first two minutes
 rolls the update back. The wire formats are in [PROTOCOL.md](PROTOCOL.md).
 
+### What is not protected
+
+The device trusts its own local users and processes. The browser's DevTools port on `127.0.0.1` has no
+authentication, the device API token is visible on the kiosk browser's command line, and root can read the
+device key. Keep untrusted people and programs off the screen's machine. A URL app served over `http://`
+exposes its token to the network path; serve URL apps over `https`. See
+[docs/linux-install.md](docs/linux-install.md#what-the-device-trusts).
+
 ## Platforms
 
 - **Linux** (amd64 and arm64): works now. A `.deb` installs it; see [docs/linux-install.md](docs/linux-install.md).
