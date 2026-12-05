@@ -55,9 +55,10 @@ type Cache struct {
 	dir    string
 	max    int64
 
-	mu      sync.Mutex
-	clock   uint64 // use counter: higher is more recent; no wall clock involved
-	entries map[string]*stored
+	mu       sync.Mutex
+	clock    uint64 // use counter: higher is more recent; no wall clock involved
+	entries  map[string]*stored
+	inflight map[string]*call
 }
 
 // ID returns the cache id for a URL.
@@ -82,7 +83,7 @@ func New(d *state.Dir, client *http.Client, maxBytes int64) (*Cache, error) {
 		}
 		maxBytes = m
 	}
-	c := &Cache{state: d, client: client, dir: dir, max: maxBytes, entries: map[string]*stored{}}
+	c := &Cache{state: d, client: client, dir: dir, max: maxBytes, entries: map[string]*stored{}, inflight: map[string]*call{}}
 	var idx index
 	if _, err := d.ReadJSON(indexFile, &idx); err != nil {
 		// A damaged index is the same as an empty cache; the files are re-downloaded on demand.
@@ -141,32 +142,66 @@ func (c *Cache) touch(e *stored) {
 	e.Used = c.clock
 }
 
+// call is one download in flight; waiters block on done.
+type call struct {
+	done  chan struct{}
+	entry Entry
+	err   error
+}
+
 // Add downloads url into the cache unless it is already there, and returns
 // its entry. The hash is computed from the downloaded bytes. If the file
 // would not fit, least recently used files are deleted to make room; a file
 // larger than the whole cache is refused.
+//
+// Concurrent calls for the same URL share one download and get the same
+// result; different URLs download in parallel. A file is listed (and so can
+// be evicted) only once it is complete, so a download in progress is never
+// evicted.
 func (c *Cache) Add(ctx context.Context, url string) (Entry, error) {
 	id := ID(url)
-	c.mu.Lock()
-	if e := c.entries[id]; e != nil {
-		c.touch(e)
+	for {
+		c.mu.Lock()
+		if e := c.entries[id]; e != nil {
+			c.touch(e)
+			c.mu.Unlock()
+			return e.Entry, nil
+		}
+		if cl := c.inflight[id]; cl != nil {
+			c.mu.Unlock()
+			select {
+			case <-cl.done:
+			case <-ctx.Done():
+				return Entry{}, ctx.Err()
+			}
+			// The other caller's cancellation is not ours: try again.
+			if cl.err != nil && ctx.Err() == nil &&
+				(errors.Is(cl.err, context.Canceled) || errors.Is(cl.err, context.DeadlineExceeded)) {
+				continue
+			}
+			return cl.entry, cl.err
+		}
+		cl := &call{done: make(chan struct{})}
+		c.inflight[id] = cl
 		c.mu.Unlock()
-		return e.Entry, nil
-	}
-	c.mu.Unlock()
 
-	// The download runs unlocked so one slow file does not block playback lookups.
+		cl.entry, cl.err = c.download(ctx, id, url)
+		c.mu.Lock()
+		delete(c.inflight, id)
+		c.mu.Unlock()
+		close(cl.done)
+		return cl.entry, cl.err
+	}
+}
+
+func (c *Cache) download(ctx context.Context, id, url string) (Entry, error) {
+	// The download runs unlocked so one slow file does not block other callers.
 	sha, size, err := fetch.Download(ctx, c.client, url, c.file(id), "", c.max)
 	if err != nil {
 		return Entry{}, fmt.Errorf("cache: %w", err)
 	}
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e := c.entries[id]; e != nil { // a concurrent Add of the same URL finished first
-		c.touch(e)
-		return e.Entry, nil
-	}
 	e := &stored{Entry: Entry{ID: id, URL: url, Size: size, SHA256: sha, LocalPath: c.file(id)}}
 	c.touch(e)
 	if err := c.makeRoom(size); err != nil {

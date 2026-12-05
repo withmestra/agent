@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -257,5 +259,96 @@ func TestDownloadFailureAddsNothing(t *testing.T) {
 	}
 	if len(c.List()) != 0 {
 		t.Fatal("entry listed")
+	}
+}
+
+func TestConcurrentAddsShareDownloads(t *testing.T) {
+	t.Parallel()
+	var hits sync.Map // path -> *atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v, _ := hits.LoadOrStore(r.URL.Path, new(atomic.Int32))
+		v.(*atomic.Int32).Add(1)
+		http.ServeContent(w, r, "m", time.Time{}, bytes.NewReader(bytes.Repeat([]byte(r.URL.Path[1:2]), 1000)))
+	}))
+	defer srv.Close()
+	c, _ := open(t, srv, 100000)
+	urls := []string{"/a", "/b", "/c"}
+	const per = 8
+	results := make([][]Entry, len(urls))
+	for i := range results {
+		results[i] = make([]Entry, per)
+	}
+	var wg sync.WaitGroup
+	for i, u := range urls {
+		for j := 0; j < per; j++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				e, err := c.Add(t.Context(), srv.URL+u)
+				if err != nil {
+					t.Error(err)
+				}
+				results[i][j] = e
+				c.List()
+				c.Path(e.ID)
+			}()
+		}
+	}
+	wg.Wait()
+	for i, u := range urls {
+		for j := 1; j < per; j++ {
+			if results[i][j] != results[i][0] {
+				t.Fatalf("%s: callers got different entries", u)
+			}
+		}
+		if results[i][0].ID == "" {
+			t.Fatalf("%s: empty entry", u)
+		}
+	}
+	if n := len(c.List()); n != len(urls) {
+		t.Fatalf("%d entries", n)
+	}
+	// Single-flight is best effort across a finished download (later calls are hits), but
+	// no URL can be fetched more than once because it is listed before inflight is cleared.
+	for _, u := range urls {
+		v, _ := hits.Load(u)
+		if n := v.(*atomic.Int32).Load(); n != 1 {
+			t.Fatalf("%s downloaded %d times", u, n)
+		}
+	}
+}
+
+func TestConcurrentAddsWithEvictionAndDelete(t *testing.T) {
+	t.Parallel()
+	srv := media(t)
+	c, _ := open(t, srv, 3000)
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := string(rune('a' + i%6))
+			e, err := c.Add(t.Context(), srv.URL+"/"+name)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			c.Path(e.ID)
+			if i%4 == 0 {
+				c.Delete(e.ID)
+			}
+			c.List()
+		}()
+	}
+	wg.Wait()
+	var total int64
+	for _, e := range c.List() {
+		total += e.Size
+		if _, err := os.Stat(e.LocalPath); err != nil {
+			t.Fatalf("listed file missing: %v", err)
+		}
+	}
+	if total > 3000 {
+		t.Fatalf("cache holds %d bytes over its cap", total)
 	}
 }
