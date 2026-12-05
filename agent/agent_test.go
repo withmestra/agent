@@ -113,6 +113,7 @@ type bundleHost struct {
 	fail    atomic.Bool
 	apps    map[string]protocol.App // "a" and "b", "slow" (a, but its download stalls) and "bad" (a hash that does not match)
 	started chan struct{}           // a download of slow.zip began
+	aborted chan struct{}           // a download of slow.zip was cut off by the client
 	release chan struct{}           // closed to let slow.zip finish
 	once    sync.Once
 	hits    sync.Map // file name -> *atomic.Int32
@@ -147,7 +148,7 @@ func zipBytes(t *testing.T, body string) []byte {
 
 func newBundleHost(t *testing.T) *bundleHost {
 	t.Helper()
-	h := &bundleHost{apps: map[string]protocol.App{}, started: make(chan struct{}, 1), release: make(chan struct{})}
+	h := &bundleHost{apps: map[string]protocol.App{}, started: make(chan struct{}, 1), aborted: make(chan struct{}, 1), release: make(chan struct{})}
 	files := map[string][]byte{}
 	h.ts = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h.fail.Load() {
@@ -168,6 +169,10 @@ func newBundleHost(t *testing.T) *bundleHost {
 			select {
 			case <-h.release:
 			case <-r.Context().Done():
+				select {
+				case h.aborted <- struct{}{}:
+				default:
+				}
 				return
 			}
 			w.Write(z[len(z)/2:])
@@ -1228,4 +1233,73 @@ func TestCommandsHaveATimeBudget(t *testing.T) {
 	if r.kiosk.restarts != 5 {
 		t.Fatalf("%d restarts in all, want each command once", r.kiosk.restarts)
 	}
+}
+
+func TestRemovalCancelsARunningInstall(t *testing.T) {
+	t.Parallel()
+	r := newLoopRig(t)
+	r.waitInstall = false
+	r.set(r.host.apps["slow"], protocol.Settings{})
+	a := r.newAgent()
+	err := r.run(a, 10, func(n int) {
+		switch n {
+		case 1:
+			<-r.host.started // the download is under way and held
+			if err := r.srv.Remove(r.id); err != nil {
+				t.Fatal(err)
+			}
+			r.queue("refetch", "") // the next round finds the removal
+		}
+	})
+	if !errors.Is(err, ErrRemoved) {
+		t.Fatalf("Run = %v, want ErrRemoved", err)
+	}
+	<-r.host.aborted // the held download was cut off
+	if _, err := os.Stat(r.dir.Path("apps", "current.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an install wrote to the state directory: %v", err)
+	}
+	if a.inst != nil {
+		t.Fatal("the install is still registered")
+	}
+	for _, name := range []string{PairingFile, ConfigFile, "device.key"} {
+		if _, err := os.Stat(r.dir.Path(name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s survived the removal: %v", name, err)
+		}
+	}
+}
+
+// The loop sleeps through the heartbeat interval; a finished install must end that sleep and show the app.
+func TestFinishedInstallWakesTheSleep(t *testing.T) {
+	t.Parallel()
+	r := newLoopRig(t)
+	r.waitInstall = false
+	r.set(r.host.apps["slow"], protocol.Settings{})
+	a := r.newAgent()
+	sleeping := make(chan time.Duration)
+	a.o.Sleep = func(ctx context.Context, d time.Duration) error {
+		select {
+		case sleeping <- d:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		<-ctx.Done() // the clock never moves: only a wake-up (or the end of the run) can end this sleep
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	<-sleeping // the first round is over and the loop sleeps; the install is held
+	<-r.host.started
+	if r.kiosk.count() != 0 {
+		t.Fatal("shown before the bundle arrived")
+	}
+	r.host.letGo()
+	<-sleeping // only reached if the finished install ended the first sleep
+	if !strings.Contains(r.kiosk.last(), "/app/index.html?v=") {
+		t.Fatalf("the bundle was not shown after the wake-up: %q", r.kiosk.shows)
+	}
+	cancel()
+	expectCanceled(t, <-done)
 }

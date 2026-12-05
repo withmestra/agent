@@ -267,13 +267,17 @@ func (a *Agent) Rollback(ctx context.Context) (bool, error) {
 	}
 	a.appMu.Lock()
 	defer a.appMu.Unlock()
+	// An install still running could switch the current bundle after the rollback has: end it first.
+	if j := a.inst; j != nil {
+		a.cancelInstallLocked()
+		<-j.finished
+	}
 	ok, err := a.o.Bundles.Rollback()
 	if err != nil || !ok {
 		return false, err
 	}
 	a.rolledBack = a.want
 	a.origin = ""
-	a.cancelInstallLocked() // an install of the bundle that was rolled back must not switch it back
 	a.o.Local.SetAppOrigin("")
 	dir, version := a.o.Bundles.Current()
 	sha := filepath.Base(dir)
@@ -494,6 +498,7 @@ func (a *Agent) syncConfig(ctx context.Context) error {
 	switch {
 	case errors.Is(err, ErrRemoved):
 		a.log.Warn("the server removed this device; erasing the pairing")
+		a.stopInstall() // nothing may write to the state directory once it is erased
 		if rerr := Reset(a.o.State); rerr != nil {
 			a.log.Error("reset failed", "error", rerr)
 		}
@@ -667,13 +672,13 @@ func (a *Agent) applyAppLocked(ctx context.Context) (switched bool) {
 		a.cancelInstallLocked()
 		a.clearErr("app")
 	}
+	if a.inst != nil && (!a.haveWant || !sameApp(a.inst.app, a.want) || (a.rolledBack.Kind != "" && a.want == a.rolledBack)) {
+		a.cancelInstallLocked() // the config moved on; a finished install nobody will use must not keep waking the loop
+	}
 	if !a.haveWant || (applied.Kind != "" && sameApp(a.want, applied)) || (a.rolledBack.Kind != "" && a.want == a.rolledBack) {
 		return false
 	}
 	app := a.want
-	if a.inst != nil && !sameApp(a.inst.app, app) {
-		a.cancelInstallLocked() // the config moved on
-	}
 	var target, origin string
 	switch app.Kind {
 	case protocol.AppBundle:
@@ -696,7 +701,9 @@ func (a *Agent) applyAppLocked(ctx context.Context) (switched bool) {
 			} else if a.now().Before(a.fail.retryAt) {
 				return false
 			} else {
-				a.startInstallLocked(app)
+				if a.fatal == nil {
+					a.startInstallLocked(app)
+				}
 				return false
 			}
 		} else {
