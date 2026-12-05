@@ -169,7 +169,7 @@ type PanelStatus struct {
 	OK    bool   `json:"ok"`
 }
 
-// UpdateStatus is the self-update state ("off", "idle", "downloading", "installing", "failed") and the version
+// UpdateStatus is the self-update state ("off", "idle", "downloading", "installing", "pending", "failed") and the version
 // it concerns, if any.
 type UpdateStatus struct {
 	State   string `json:"state"`

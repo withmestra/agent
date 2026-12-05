@@ -197,6 +197,7 @@ func TestLdflagsVersion(t *testing.T) {
 	for in, want := range map[string]string{
 		"-s -w -X main.version=1.2.3":                   "1.2.3",
 		"-X main.version=0.1.0-rc.1 -X other.x=y":       "0.1.0-rc.1",
+		"-X notmain.version=1.0.0":                      "",
 		`-X "main.version=2.0.0"`:                       "2.0.0",
 		"-X withmestra.com/agent/update.CompiledKeys=k": "",
 	} {

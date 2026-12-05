@@ -109,8 +109,12 @@ func (u *Updater) Enabled() bool { return u.disabled() == nil }
 // Status is the update state for the heartbeat: off, idle, downloading, installing or failed.
 func (u *Updater) Status() protocol.UpdateStatus {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.status
+	st := u.status
+	u.mu.Unlock()
+	if st.State == "idle" && u.Pending() {
+		return protocol.UpdateStatus{State: "pending", Version: u.o.Version} // installed, not yet confirmed
+	}
+	return st
 }
 
 func (u *Updater) set(state, version string) {

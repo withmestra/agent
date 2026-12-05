@@ -185,6 +185,7 @@ type Agent struct {
 	nextUpdate time.Time
 	updateNow  bool // a command asked for a check
 	fetchedOK  bool // the config was fetched from the server in this run
+	fetchBad   bool // the last config fetch failed for a reason other than the network
 	confirmed  bool
 
 	// Shared with other goroutines (status readers, the watchdog).
@@ -569,10 +570,11 @@ func (a *Agent) syncConfig(ctx context.Context) error {
 		a.markUnknown()
 	case err != nil:
 		a.log.Warn("config fetch failed", "error", err)
+		a.fetchBad = !networkError(err)
 	case !changed:
-		a.fetchedOK = true
+		a.fetchedOK, a.fetchBad = true, false
 	default:
-		a.fetchedOK = true
+		a.fetchedOK, a.fetchBad = true, false
 		a.log.Info("config changed", "seq", cfg.Seq)
 		a.applyConfig(ctx, cfg)
 	}

@@ -255,7 +255,8 @@ Request:
 ```
 
 `panel` is absent when no panel is configured. `update.state` is one of `off` (no release keys in this build),
-`idle`, `downloading`, `installing`, `failed`.
+`idle`, `downloading`, `installing`, `pending` (this build is a new version that has not yet confirmed it
+works), `failed`.
 
 Reply `200`:
 

@@ -180,3 +180,31 @@ func deref(r *Record) any {
 	}
 	return *r
 }
+
+func TestBrokenLinkPerRecordState(t *testing.T) {
+	t.Parallel()
+	for state, want := range map[string]string{
+		StateGood: "1.1.0", StateIdle: "1.1.0", StatePending: "1.0.0", StateRolledBack: "1.0.0",
+	} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			l := Layout{Root: t.TempDir()}
+			put(t, l, "1.0.0")
+			put(t, l, "1.1.0")
+			if err := l.WriteRecord(Record{State: state, From: "1.0.0", To: "1.1.0"}); err != nil {
+				t.Fatal(err)
+			}
+			path, problems := l.Prepare() // no current link
+			if path != l.Binary(want) || len(problems) != 0 {
+				t.Errorf("runs %s (%v), want %s", path, problems, want)
+			}
+		})
+	}
+	// Good, and 1.1.0 is the only version: it still runs.
+	l := Layout{Root: t.TempDir()}
+	put(t, l, "1.1.0")
+	l.WriteRecord(Record{State: StateGood, From: "1.0.0", To: "1.1.0"})
+	if path, _ := l.Prepare(); path != l.Binary("1.1.0") {
+		t.Errorf("only version: runs %q", path)
+	}
+}

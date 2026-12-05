@@ -5,10 +5,16 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"withmestra.com/agent/client"
 	"withmestra.com/agent/protocol"
 )
 
@@ -229,5 +235,61 @@ func TestPendingStatusOtherThanThisRunIsIgnored(t *testing.T) {
 	expectCanceled(t, r.run(a, 300, nil))
 	if f.confirms.Load() != 0 {
 		t.Error("confirmed")
+	}
+}
+
+func TestOfflineNewVersionWithADeadKioskFails(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	r, a := updaterRig(t, f)
+	expectCanceled(t, r.run(a, 2, nil))
+	f.pending.Store(true)
+	r.down.Store(true)
+	r.kiosk.dead = true
+	b := r.newAgent(func(o *Options) { o.Updater = f })
+	start := r.clock.Now()
+	if err := r.run(b, 1000, nil); !errors.Is(err, ErrUnhealthy) {
+		t.Fatalf("Run = %v, want ErrUnhealthy", err)
+	}
+	if d := r.clock.Now().Sub(start); d != healthWindow {
+		t.Errorf("failed after %v, want %v", d, healthWindow)
+	}
+}
+
+func TestNewVersionWhoseConfigFetchKeepsBeingRefusedFailsAfterTheWindow(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	r, a := updaterRig(t, f)
+	expectCanceled(t, r.run(a, 2, nil))
+	f.pending.Store(true)
+	r.configStatus.Store(500)
+	b := r.newAgent(func(o *Options) { o.Updater = f })
+	start := r.clock.Now()
+	if err := r.run(b, 1000, nil); !errors.Is(err, ErrUnhealthy) {
+		t.Fatalf("Run = %v, want ErrUnhealthy", err)
+	}
+	if d := r.clock.Now().Sub(start); d < healthWindow {
+		t.Errorf("failed after %v, before the window", d)
+	}
+	if f.confirms.Load() != 0 {
+		t.Error("confirmed")
+	}
+}
+
+func TestNetworkError(t *testing.T) {
+	t.Parallel()
+	refused := &url.Error{Op: "Get", URL: "https://x", Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}}
+	for err, want := range map[error]bool{
+		refused:                                     true,
+		context.DeadlineExceeded:                    true,
+		fmt.Errorf("wrapped: %w", refused):          true,
+		io.ErrUnexpectedEOF:                         true,
+		&client.StatusError{Status: 500}:            false,
+		errors.New("config refused: bad signature"): false,
+		client.ErrBadReply:                          false,
+	} {
+		if got := networkError(err); got != want {
+			t.Errorf("networkError(%v) = %v, want %v", err, got, want)
+		}
 	}
 }

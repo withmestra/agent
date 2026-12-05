@@ -180,13 +180,22 @@ func checkBuiltVersion(file, version string, stderr io.Writer) error {
 
 // ldflagsVersion finds the value given to -X main.version in a -ldflags string.
 func ldflagsVersion(flags string) (string, bool) {
-	_, rest, ok := strings.Cut(flags, "main.version=")
-	if !ok {
-		return "", false
+	const name = "main.version="
+	for from := 0; ; {
+		i := strings.Index(flags[from:], name)
+		if i < 0 {
+			return "", false
+		}
+		i += from
+		from = i + len(name)
+		if i > 0 && !strings.ContainsRune(" \t\"'", rune(flags[i-1])) {
+			continue // another package's main.version, such as "x/main.version="
+		}
+		rest := flags[from:]
+		end := strings.IndexAny(rest, " \t\"'")
+		if end < 0 {
+			end = len(rest)
+		}
+		return rest[:end], true
 	}
-	end := strings.IndexAny(rest, " \t\"'")
-	if end < 0 {
-		end = len(rest)
-	}
-	return rest[:end], true
 }

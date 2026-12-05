@@ -220,13 +220,14 @@ type loopRig struct {
 
 	waitInstall bool // a sleep waits for a running install, as a woken sleep would
 
-	down        atomic.Bool // every request is answered 503
-	unknown     atomic.Bool // every request is answered 401 unknown_device
-	failResults atomic.Bool // posting a command result is answered 503
-	override    atomic.Pointer[string]
-	beats       atomic.Int32
-	posts       atomic.Int32
-	bodies      sync.Map // command id -> result body
+	configStatus atomic.Int32 // when set, GET /config is answered with this status
+	down         atomic.Bool  // every request is answered 503
+	unknown      atomic.Bool  // every request is answered 401 unknown_device
+	failResults  atomic.Bool  // posting a command result is answered 503
+	override     atomic.Pointer[string]
+	beats        atomic.Int32
+	posts        atomic.Int32
+	bodies       sync.Map // command id -> result body
 }
 
 func newLoopRig(t *testing.T) *loopRig {
@@ -242,6 +243,10 @@ func newLoopRig(t *testing.T) *loopRig {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			io.WriteString(w, `{"error":"unknown_device"}`)
+			return
+		}
+		if st := r.configStatus.Load(); st != 0 && req.URL.Path == protocol.BasePath+"/config" {
+			w.WriteHeader(int(st))
 			return
 		}
 		switch {

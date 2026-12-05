@@ -10,8 +10,8 @@ type Facts struct {
 	// names an incomplete version.
 	Current   string
 	CurrentOK bool
-	// FromOK is whether Rec.From is installed. Best is the highest installed version other than Rec.To (and
-	// other than the current one when that is not usable); BestOK is false when there is none.
+	// FromOK is whether Rec.From is installed. Best is the highest installed version, other than Rec.To while
+	// the record is pending or rolled back; BestOK is false when there is none.
 	FromOK bool
 	Best   string
 	BestOK bool
@@ -82,7 +82,12 @@ func (l Layout) Gather() Facts {
 	if f.HaveRec {
 		f.FromOK = f.Rec.From != "" && l.Complete(f.Rec.From)
 	}
-	f.Best, f.BestOK = l.Best(f.Rec.To)
+	// The version of a pending or rolled-back update is not a place to land; once it is good it is.
+	if f.HaveRec && (f.Rec.State == StatePending || f.Rec.State == StateRolledBack) {
+		f.Best, f.BestOK = l.Best(f.Rec.To)
+	} else {
+		f.Best, f.BestOK = l.Best()
+	}
 	return f
 }
 

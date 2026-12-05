@@ -4,6 +4,9 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"time"
 )
 
@@ -58,8 +61,8 @@ func (a *Agent) selfUpdate(ctx context.Context) {
 
 // confirmNew confirms the running build once a config fetch has worked in this run (a 304 counts) and the app
 // is on screen. A build that is only offline is not failing: it stays pending and keeps running until the
-// network returns. It has failed only when, past healthWindow, the server has answered a heartbeat and the
-// browser still is not up; the launcher then counts the start.
+// network returns. Past healthWindow it has failed when the browser is not up, or when the config fetch fails
+// for a reason other than the network (a refused config, an error status); the launcher then counts the start.
 func (a *Agent) confirmNew(ctx context.Context, now time.Time) {
 	alive := a.alive(ctx)
 	if a.fetchedOK && alive {
@@ -71,8 +74,8 @@ func (a *Agent) confirmNew(ctx context.Context, now time.Time) {
 		a.log.Info("the new version works", "version", Version)
 		return
 	}
-	if !alive && a.beats > 0 && !now.Before(a.started.Add(healthWindow)) {
-		a.log.Error("the new version could not bring the app up", "version", Version)
+	if (!alive || a.fetchBad) && !now.Before(a.started.Add(healthWindow)) {
+		a.log.Error("the new version did not come up", "version", Version, "kiosk_alive", alive, "config_fetch_failing", a.fetchBad)
 		a.fatal = ErrUnhealthy
 	}
 }
@@ -117,4 +120,11 @@ func (a *Agent) nextUpdateWake(now time.Time) time.Time {
 		return time.Time{} // its end wakes the loop
 	}
 	return a.nextUpdate
+}
+
+// networkError reports whether err is the network failing (no route, refused, timed out, cut off) rather than
+// the server or the device refusing something.
+func networkError(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }

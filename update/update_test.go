@@ -171,8 +171,14 @@ func TestHappyPathInstallsAndFlipsCurrent(t *testing.T) {
 	if !n.Pending() {
 		t.Fatal("the new version should be pending")
 	}
+	if st := n.Status(); st.State != "pending" || st.Version != "1.1.0" {
+		t.Errorf("status while pending = %+v", st)
+	}
 	if err := n.ConfirmHealthy(); err != nil {
 		t.Fatal(err)
+	}
+	if st := n.Status(); st.State != "idle" {
+		t.Errorf("status after confirming = %+v", st)
 	}
 	if n.Pending() {
 		t.Error("still pending after ConfirmHealthy")
