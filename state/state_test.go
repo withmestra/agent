@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
 package state
 
 import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -41,8 +44,16 @@ func TestWriteJSONAtomic(t *testing.T) {
 	if n := countTemp(t, root); n != 1 {
 		t.Fatalf("expected 1 leftover temp file, got %d", n)
 	}
-	if ok, _ := d.ReadJSON("a.json.tmp", &got); ok {
-		t.Fatal("temp file read as state")
+	es, _ := os.ReadDir(root)
+	for _, e := range es {
+		if tempName.MatchString(e.Name()) {
+			if !strings.HasPrefix(e.Name(), ".tmp-a.json-") {
+				t.Fatalf("unexpected temp name %s", e.Name())
+			}
+			if ok, _ := d.ReadJSON(e.Name(), &doc{}); !ok {
+				t.Fatal("leftover temp file should exist on disk but never under a state name")
+			}
+		}
 	}
 
 	// Reopening cleans it up and the old file still reads.
@@ -132,5 +143,56 @@ func TestPathJoins(t *testing.T) {
 	}
 	if got, want := d.Path("apps", "x"), filepath.Join(root, "apps", "x"); got != want {
 		t.Fatalf("got %s want %s", got, want)
+	}
+}
+
+func TestOpenCleansOnlyOwnTempFiles(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	mk := func(rel string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	gone := []string{mk(".tmp-a.json-123"), mk("sub/.tmp-b.json-9")}
+	kept := []string{
+		mk("apps/x/.tmp-bundle-1"), mk("cache/.tmp-dl-2"), mk("store/.tmp-y-3"),
+		mk(".tmp-notours"), mk(".tmp-user-file.txt"), mk("sub/deep/.tmp-c.json-4"),
+	}
+	if _, err := Open(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range gone {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("%s survived", p)
+		}
+	}
+	for _, p := range kept {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s removed", p)
+		}
+	}
+}
+
+func TestOpenTightensMode(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("no unix modes")
+	}
+	root := filepath.Join(t.TempDir(), "s")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(root); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(root)
+	if m := fi.Mode().Perm(); m != 0o700 {
+		t.Fatalf("mode %o, want 700", m)
 	}
 }

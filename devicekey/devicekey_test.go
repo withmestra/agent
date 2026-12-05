@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 package devicekey
 
 import (
@@ -66,5 +68,26 @@ func TestDeviceKeyCorrupt(t *testing.T) {
 				t.Fatal("corrupt key file was overwritten")
 			}
 		})
+	}
+}
+
+func TestDeviceKeyTightensMode(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("no unix modes")
+	}
+	d := open(t)
+	if _, err := LoadOrCreate(d); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(d.Path("device.key"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreate(d); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(d.Path("device.key"))
+	if m := fi.Mode().Perm(); m != 0o600 {
+		t.Fatalf("mode %o, want 600", m)
 	}
 }

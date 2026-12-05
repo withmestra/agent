@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package state keeps the agent's files in one directory.
 //
 // Every file is replaced atomically: the new content is written to a
@@ -14,11 +16,18 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
-	"strings"
 )
 
 const tempPrefix = ".tmp-"
+
+// tempName matches exactly what WriteFile creates: ".tmp-<name>-<digits>".
+var tempName = regexp.MustCompile(`^\.tmp-.+-[0-9]+$`)
+
+// leaveAlone are directories whose contents belong to other parts of the
+// agent (installed bundles, resumable downloads); Open never cleans them.
+var leaveAlone = map[string]bool{"apps": true, "cache": true, "store": true}
 
 // afterWriteHook is a test seam. It runs after the temporary file is written
 // and flushed and before it is renamed into place. A non-nil error aborts the
@@ -36,28 +45,65 @@ func Open(path string) (*Dir, error) {
 	if path == "" {
 		return nil, errors.New("state: empty directory path")
 	}
-	if err := os.MkdirAll(path, 0o700); err != nil {
+	if err := mkdirAllSynced(path); err != nil {
 		return nil, fmt.Errorf("state: create %s: %w", path, err)
 	}
-	d := &Dir{path: path}
-	if err := d.cleanTemp(); err != nil {
-		return nil, err
+	if runtime.GOOS != "windows" {
+		// An existing directory with looser permissions is tightened.
+		if err := os.Chmod(path, 0o700); err != nil {
+			return nil, fmt.Errorf("state: chmod %s: %w", path, err)
+		}
 	}
+	d := &Dir{path: path}
+	d.cleanTemp()
 	return d, nil
 }
 
-func (d *Dir) cleanTemp() error {
-	return filepath.WalkDir(d.path, func(p string, e fs.DirEntry, err error) error {
+// cleanTemp removes leftovers of interrupted writes from the top level and
+// from the directories state files are written into. It is best effort: a
+// directory that cannot be read never stops the agent from starting.
+func (d *Dir) cleanTemp() {
+	clean := func(dir string) []fs.DirEntry {
+		es, err := os.ReadDir(dir)
 		if err != nil {
-			return err
+			return nil
 		}
-		if !e.IsDir() && strings.HasPrefix(e.Name(), tempPrefix) {
-			if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("state: remove stale %s: %w", p, err)
+		for _, e := range es {
+			if !e.IsDir() && tempName.MatchString(e.Name()) {
+				os.Remove(filepath.Join(dir, e.Name()))
 			}
 		}
-		return nil
-	})
+		return es
+	}
+	for _, e := range clean(d.path) {
+		if e.IsDir() && !leaveAlone[e.Name()] {
+			clean(filepath.Join(d.path, e.Name()))
+		}
+	}
+}
+
+// mkdirAllSynced is MkdirAll (mode 0700) that also flushes the parent of each
+// directory it creates, so a power cut cannot lose a new directory.
+func mkdirAllSynced(dir string) error {
+	var missing []string
+	for p := dir; ; p = filepath.Dir(p) {
+		if _, err := os.Stat(p); err == nil {
+			break
+		}
+		missing = append(missing, p)
+		if filepath.Dir(p) == p {
+			break
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := syncDir(filepath.Dir(missing[i])); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Path returns the absolute location of a file or directory inside the state
@@ -101,7 +147,7 @@ func (d *Dir) WriteFile(name string, data []byte) error {
 	}
 	final := d.Path(name)
 	dir := filepath.Dir(final)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirAllSynced(dir); err != nil {
 		return fmt.Errorf("state: create %s: %w", dir, err)
 	}
 	f, err := os.CreateTemp(dir, tempPrefix+filepath.Base(name)+"-*")

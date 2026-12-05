@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package devicekey holds the device's Ed25519 identity.
 //
 // The key lives in the state directory as device.key: the 32-byte private
@@ -15,6 +17,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"runtime"
 	"strings"
 
 	"withmestra.com/agent/state"
@@ -38,6 +41,12 @@ func LoadOrCreate(d *state.Dir) (ed25519.PrivateKey, error) {
 	}
 	if len(seed) != ed25519.SeedSize {
 		return nil, fmt.Errorf("devicekey: %s is corrupt: seed is %d bytes, want %d", fileName, len(seed), ed25519.SeedSize)
+	}
+	if runtime.GOOS != "windows" {
+		// An existing file with looser permissions is tightened.
+		if err := os.Chmod(d.Path(fileName), 0o600); err != nil {
+			return nil, fmt.Errorf("devicekey: chmod: %w", err)
+		}
 	}
 	return ed25519.NewKeyFromSeed(seed), nil
 }
