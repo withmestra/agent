@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package fakeserver is an in-memory implementation of the server side of the agent protocol (PROTOCOL.md). It
+// exists for tests, demos and for anyone who wants to try the agent without an account.
+//
+// A Server is an http.Handler. The protocol routes live under protocol.BasePath. Admin routes under /admin/ let
+// a person (or a script) claim pairing codes, set configs, queue commands and read results; they are
+// unauthenticated on purpose, so never expose a Server to an untrusted network. Tests can use the same
+// operations as plain methods: Claim, SetConfig, Queue, Results, Upload, PublishRelease and RotateKeys.
+package fakeserver
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"withmestra.com/agent/protocol"
+)
+
+// PairCodeTTL is how long a pairing code can be claimed, measured on the server's clock.
+const PairCodeTTL = 10 * time.Minute
+
+// pollAfterS is the poll interval the server asks devices to use while pairing.
+const pollAfterS = 5
+
+// Request body limits for routes the protocol gives none for.
+const (
+	smallBodyLimit     = 64 << 10
+	heartbeatBodyLimit = protocol.MaxEnvelopePayload
+)
+
+// Errors returned by the helper methods.
+var (
+	ErrUnknownCode   = errors.New("fakeserver: no such pairing code")
+	ErrCodeExpired   = errors.New("fakeserver: pairing code expired")
+	ErrUnknownDevice = errors.New("fakeserver: no such device")
+)
+
+// Options configures a Server. Nil keys are generated. Now defaults to time.Now; tests inject a fake clock.
+type Options struct {
+	// ServerKey signs configs. Its public key is what devices pin at pairing.
+	ServerKey ed25519.PrivateKey
+	// ReleaseKey signs release envelopes.
+	ReleaseKey ed25519.PrivateKey
+	// Now is the server's clock, used for the clock window, the Date header and pairing-code expiry.
+	Now func() time.Time
+	// OnRotate, if set, is called with the new server keys whenever RotateKeys changes them, so a command
+	// can persist them.
+	OnRotate func(keys []ed25519.PrivateKey)
+}
+
+// Server is the fake agent server. Create it with New.
+type Server struct {
+	now      func() time.Time
+	onRotate func([]ed25519.PrivateKey)
+	mux      *http.ServeMux
+
+	mu         sync.Mutex
+	serverKeys []ed25519.PrivateKey // current set; the first signs once devices have pinned it
+	retired    []ed25519.PrivateKey // earlier sets, kept to sign the config that hands over to a new one
+	releaseKey ed25519.PrivateKey
+	pairs      map[string]*pairing // by pair id
+	codes      map[string]*pairing // unclaimed pairs by code
+	devices    map[string]*device
+	commands   map[string]*command // by command id
+	uploads    map[string][]byte
+	releases   map[string]protocol.Envelope // by platform
+}
+
+type pairing struct {
+	id        string
+	code      string
+	pub       ed25519.PublicKey
+	req       protocol.PairRequest
+	expires   time.Time
+	deviceID  string // set once claimed
+	claimedAt time.Time
+}
+
+type device struct {
+	id       string
+	pub      ed25519.PublicKey
+	platform string
+	hostname string
+	pinned   []ed25519.PublicKey // the server keys the device is known to hold
+	config   protocol.Config
+	env      protocol.Envelope
+	signer   ed25519.PublicKey // key that signed env
+	etag     string
+	seq      int64
+	queue    []*command // in order queued
+	results  []protocol.CommandResult
+	status   *protocol.Status
+	lastSeen time.Time
+}
+
+type command struct {
+	protocol.Command
+	device    string
+	delivered bool
+	done      bool
+}
+
+// New returns a Server. It panics only if the system's random source fails.
+func New(opts Options) *Server {
+	s := &Server{
+		now:        opts.Now,
+		onRotate:   opts.OnRotate,
+		serverKeys: []ed25519.PrivateKey{opts.ServerKey},
+		releaseKey: opts.ReleaseKey,
+		pairs:      map[string]*pairing{},
+		codes:      map[string]*pairing{},
+		devices:    map[string]*device{},
+		commands:   map[string]*command{},
+		uploads:    map[string][]byte{},
+		releases:   map[string]protocol.Envelope{},
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if opts.ServerKey == nil {
+		s.serverKeys = []ed25519.PrivateKey{newKey()}
+	}
+	if s.releaseKey == nil {
+		s.releaseKey = newKey()
+	}
+	s.mux = http.NewServeMux()
+	b := protocol.BasePath
+	s.mux.HandleFunc("POST "+b+"/pair", s.handlePair)
+	s.mux.HandleFunc("GET "+b+"/pair/{pair_id}", s.handlePairPoll)
+	s.mux.HandleFunc("GET "+b+"/config", s.handleConfig)
+	s.mux.HandleFunc("POST "+b+"/heartbeat", s.handleHeartbeat)
+	s.mux.HandleFunc("POST "+b+"/commands/{id}/result", s.handleResult)
+	s.mux.HandleFunc("PUT "+b+"/screenshots/{id}", s.handleUpload(protocol.MaxScreenshotBytes))
+	s.mux.HandleFunc("PUT "+b+"/logs/{id}", s.handleUpload(protocol.MaxLogBytes))
+	s.mux.HandleFunc("GET "+b+"/release", s.handleRelease)
+	s.registerAdmin()
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { writeError(w, 404, "not_found", "") })
+	return s
+}
+
+func newKey() ed25519.PrivateKey {
+	_, k, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	return k
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func pub(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed25519.PublicKey) }
+
+func pubs(keys []ed25519.PrivateKey) []ed25519.PublicKey {
+	out := make([]ed25519.PublicKey, len(keys))
+	for i, k := range keys {
+		out[i] = pub(k)
+	}
+	return out
+}
+
+func encodeKeys(keys []ed25519.PublicKey) []string {
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = protocol.EncodePublicKey(k)
+	}
+	return out
+}
+
+// ServerPublicKeys returns the current server public keys, as devices pin them at pairing.
+func (s *Server) ServerPublicKeys() []ed25519.PublicKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return pubs(s.serverKeys)
+}
+
+// ReleasePublicKey returns the public key release envelopes are signed with.
+func (s *Server) ReleasePublicKey() ed25519.PublicKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return pub(s.releaseKey)
+}
+
+// ServeHTTP implements http.Handler. Every reply carries a Date header from the server's clock.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Date", s.now().UTC().Format(http.TimeFormat))
+	s.mux.ServeHTTP(w, r)
+}
+
+// --- helper methods ---
+
+// Claim claims a pairing code, as an operator would, and returns the new device's id. The device sees the
+// claim on its next poll.
+func (s *Server) Claim(code string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.codes[code]
+	if p == nil {
+		return "", ErrUnknownCode
+	}
+	if !s.now().Before(p.expires) {
+		delete(s.codes, code)
+		return "", ErrCodeExpired
+	}
+	delete(s.codes, code)
+	d := &device{id: "dev-" + randomHex(8), pub: p.pub, platform: p.req.Platform, hostname: p.req.Hostname,
+		pinned: pubs(s.serverKeys)}
+	s.devices[d.id] = d
+	p.deviceID = d.id
+	p.claimedAt = s.now()
+	// A new device starts with an empty config (no app) so it can fetch one straight away.
+	if _, err := s.issueLocked(d, protocol.App{Kind: protocol.AppNone}, protocol.Settings{}); err != nil {
+		panic(err)
+	}
+	return d.id, nil
+}
+
+// SetConfig replaces a device's app and settings and issues a new config with the next seq, which it returns.
+// The values are not validated, so tests can send a config an agent should refuse.
+func (s *Server) SetConfig(deviceID string, app protocol.App, settings protocol.Settings) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.devices[deviceID]
+	if d == nil {
+		return 0, ErrUnknownDevice
+	}
+	return s.issueLocked(d, app, settings)
+}
+
+// issueLocked builds, signs and stores the device's next config. While the device has not yet been given the
+// current server keys, the config carries them and is signed by a key the device already pins.
+func (s *Server) issueLocked(d *device, app protocol.App, settings protocol.Settings) (int64, error) {
+	cfg := protocol.Config{DeviceID: d.id, Seq: d.seq + 1, App: app, Settings: settings}
+	signer := s.serverKeys[0]
+	if !sameKeys(d.pinned, pubs(s.serverKeys)) {
+		cfg.ServerKeys = encodeKeys(pubs(s.serverKeys))
+		signer = s.signerFor(d.pinned)
+	}
+	env, err := protocol.Seal(signer, cfg)
+	if err != nil {
+		return 0, err
+	}
+	payload, _ := protocol.Decode(env.Payload)
+	sum := sha256.Sum256(payload)
+	d.seq, d.config, d.env, d.signer = cfg.Seq, cfg, env, pub(signer)
+	d.etag = `"` + hex.EncodeToString(sum[:8]) + `"`
+	return cfg.Seq, nil
+}
+
+// signerFor finds the private key (from the current or past sets) behind one of the keys a device pins.
+func (s *Server) signerFor(pinned []ed25519.PublicKey) ed25519.PrivateKey {
+	for _, k := range s.retired {
+		if slices.ContainsFunc(pinned, func(p ed25519.PublicKey) bool { return p.Equal(pub(k)) }) {
+			return k
+		}
+	}
+	return s.serverKeys[0]
+}
+
+func sameKeys(a, b []ed25519.PublicKey) bool {
+	return slices.EqualFunc(a, b, func(x, y ed25519.PublicKey) bool { return x.Equal(y) })
+}
+
+// Queue queues a command for a device and returns its id (assigned when c.ID is empty). The next heartbeat
+// delivers it, once.
+func (s *Server) Queue(deviceID string, c protocol.Command) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.devices[deviceID]
+	if d == nil {
+		return "", ErrUnknownDevice
+	}
+	if c.ID == "" {
+		c.ID = "c-" + randomHex(6)
+	}
+	if s.commands[c.ID] != nil {
+		return "", fmt.Errorf("fakeserver: command id %q already used", c.ID)
+	}
+	cmd := &command{Command: c, device: deviceID}
+	s.commands[c.ID] = cmd
+	d.queue = append(d.queue, cmd)
+	return c.ID, nil
+}
+
+// Results returns the command results a device has posted, in order.
+func (s *Server) Results(deviceID string) []protocol.CommandResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d := s.devices[deviceID]; d != nil {
+		return slices.Clone(d.results)
+	}
+	return nil
+}
+
+// Upload returns the screenshot or log bytes a device uploaded for a command, or nil.
+func (s *Server) Upload(commandID string) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.uploads[commandID])
+}
+
+// Status returns the last status a device reported in a heartbeat, or nil.
+func (s *Server) Status(deviceID string) *protocol.Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d := s.devices[deviceID]; d != nil && d.status != nil {
+		st := *d.status
+		return &st
+	}
+	return nil
+}
+
+// PublishRelease signs r with the release key and offers it to devices of r.Platform. It is not validated.
+func (s *Server) PublishRelease(r protocol.Release) error {
+	if r.Platform == "" {
+		return errors.New("fakeserver: release has no platform")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	env, err := protocol.Seal(s.releaseKey, r)
+	if err != nil {
+		return err
+	}
+	s.releases[r.Platform] = env
+	return nil
+}
+
+// RotateKeys makes newKeys (one to protocol.MaxServerKeys) the server's key set. Every device gets a new
+// config, signed by a key it already pins, that carries the new public keys. Once a device has fetched that
+// config the server signs with the new first key.
+func (s *Server) RotateKeys(newKeys []ed25519.PrivateKey) error {
+	if len(newKeys) == 0 || len(newKeys) > protocol.MaxServerKeys {
+		return fmt.Errorf("fakeserver: need 1 to %d keys", protocol.MaxServerKeys)
+	}
+	s.mu.Lock()
+	s.retired = append(s.retired, s.serverKeys...)
+	s.serverKeys = slices.Clone(newKeys)
+	for _, d := range s.devices {
+		if _, err := s.issueLocked(d, d.config.App, d.config.Settings); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+	}
+	hook := s.onRotate
+	s.mu.Unlock()
+	if hook != nil {
+		hook(slices.Clone(newKeys))
+	}
+	return nil
+}
+
+// --- HTTP plumbing ---
+
+type errorBody struct {
+	Error   string `json:"error"`
+	Message string `json:"message,omitempty"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, errorBody{Error: code, Message: msg})
+}
+
+// readBody reads at most limit bytes; a longer body gets a 413 and ok is false.
+func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("body over %d bytes", limit))
+		} else {
+			writeError(w, 400, "bad_request", "cannot read the body")
+		}
+		return nil, false
+	}
+	return b, true
+}
+
+// requestTarget is the request target as the client sent it, the string the signature covers.
+func requestTarget(r *http.Request) string {
+	if r.RequestURI != "" {
+		return r.RequestURI
+	}
+	return r.URL.RequestURI()
+}
+
+// verify checks the signature header against key and writes the 401 reply when it fails.
+func (s *Server) verify(w http.ResponseWriter, r *http.Request, key ed25519.PublicKey, body []byte) bool {
+	_, err := protocol.VerifyRequest(r.Header.Get("Agent-Signature"), key, r.Method, requestTarget(r), body, s.now())
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, protocol.ErrClock):
+		writeError(w, 401, "clock", err.Error())
+	default:
+		writeError(w, 401, "signature", err.Error())
+	}
+	return false
+}
+
+// authDevice reads the body (up to limit), finds the device the header names and verifies the request. It
+// returns the device with s.mu held; the caller unlocks.
+func (s *Server) authDevice(w http.ResponseWriter, r *http.Request, limit int64) (*device, []byte, bool) {
+	body, ok := readBody(w, r, limit)
+	if !ok {
+		return nil, nil, false
+	}
+	id, err := protocol.HeaderID(r.Header.Get("Agent-Signature"))
+	if err != nil {
+		writeError(w, 401, "signature", err.Error())
+		return nil, nil, false
+	}
+	s.mu.Lock()
+	d := s.devices[id]
+	if d == nil {
+		s.mu.Unlock()
+		writeError(w, 401, "unknown_device", "")
+		return nil, nil, false
+	}
+	if !s.verify(w, r, d.pub, body) {
+		s.mu.Unlock()
+		return nil, nil, false
+	}
+	d.lastSeen = s.now()
+	return d, body, true
+}
+
+func decodeJSON(body []byte, v any) error {
+	if err := json.Unmarshal(body, v); err != nil {
+		return err
+	}
+	return nil
+}
+
+// --- protocol handlers ---
+
+func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r, smallBodyLimit)
+	if !ok {
+		return
+	}
+	var req protocol.PairRequest
+	if err := decodeJSON(body, &req); err != nil {
+		writeError(w, 400, "bad_request", "body is not a pair request")
+		return
+	}
+	key, err := protocol.ParsePublicKey(req.PublicKey)
+	if err != nil {
+		writeError(w, 400, "bad_request", "public_key: "+err.Error())
+		return
+	}
+	if len(req.Platform) > 64 || len(req.AgentVersion) > 64 || len(req.Hostname) > 255 {
+		writeError(w, 400, "bad_request", "a field is too long")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := &pairing{id: randomHex(16), pub: key, req: req, expires: s.now().Add(PairCodeTTL)}
+	for {
+		p.code = randomCode()
+		if s.codes[p.code] == nil {
+			break
+		}
+	}
+	s.pairs[p.id] = p
+	s.codes[p.code] = p
+	writeJSON(w, http.StatusCreated, protocol.PairStarted{PairID: p.id, Code: p.code, PollAfterS: pollAfterS})
+}
+
+// randomCode returns six random decimal digits.
+func randomCode() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("%06d", n.Int64())
+}
+
+func (s *Server) handlePairPoll(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r, smallBodyLimit)
+	if !ok {
+		return
+	}
+	pairID := r.PathValue("pair_id")
+	if id, err := protocol.HeaderID(r.Header.Get("Agent-Signature")); err != nil || id != pairID {
+		writeError(w, 401, "signature", "the header must name the pair id")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.pairs[pairID]
+	if p == nil {
+		writeError(w, 401, "unknown_device", "")
+		return
+	}
+	if !s.verify(w, r, p.pub, body) {
+		return
+	}
+	switch {
+	case p.deviceID != "":
+		d := s.devices[p.deviceID]
+		if d == nil { // removed since the claim
+			writeError(w, 410, "expired", "")
+			return
+		}
+		keys := pubs(s.serverKeys)
+		d.pinned = keys
+		if !slices.ContainsFunc(keys, func(k ed25519.PublicKey) bool { return k.Equal(d.signer) }) {
+			// Keys rotated between the claim and this poll: the stored config is signed by a key the
+			// device will not pin, so issue it again.
+			if _, err := s.issueLocked(d, d.config.App, d.config.Settings); err != nil {
+				writeError(w, 500, "internal", err.Error())
+				return
+			}
+		}
+		writeJSON(w, 200, protocol.PairResult{DeviceID: d.id, ServerKeys: encodeKeys(keys)})
+	case !s.now().Before(p.expires):
+		writeError(w, 410, "expired", "the pairing code expired")
+	default:
+		w.WriteHeader(http.StatusAccepted)
+	}
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	d, _, ok := s.authDevice(w, r, smallBodyLimit)
+	if !ok {
+		return
+	}
+	defer s.mu.Unlock()
+	if matchesETag(r.Header.Get("If-None-Match"), d.etag) {
+		w.Header().Set("ETag", d.etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if len(d.config.ServerKeys) > 0 {
+		// The device now holds the keys this config carries.
+		if keys, err := parseKeys(d.config.ServerKeys); err == nil {
+			d.pinned = keys
+		}
+	}
+	w.Header().Set("ETag", d.etag)
+	writeJSON(w, 200, d.env)
+}
+
+func parseKeys(in []string) ([]ed25519.PublicKey, error) {
+	out := make([]ed25519.PublicKey, 0, len(in))
+	for _, k := range in {
+		p, err := protocol.ParsePublicKey(k)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func matchesETag(header, etag string) bool {
+	for _, part := range strings.Split(header, ",") {
+		if strings.TrimSpace(part) == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	d, body, ok := s.authDevice(w, r, heartbeatBodyLimit)
+	if !ok {
+		return
+	}
+	defer s.mu.Unlock()
+	var hb protocol.Heartbeat
+	if err := decodeJSON(body, &hb); err != nil {
+		writeError(w, 400, "bad_request", "body is not a heartbeat")
+		return
+	}
+	d.status = &hb.Status
+	reply := protocol.HeartbeatReply{Commands: []protocol.Command{}, ConfigETag: d.etag}
+	for _, c := range d.queue {
+		if !c.delivered && !c.done {
+			c.delivered = true
+			reply.Commands = append(reply.Commands, c.Command)
+		}
+	}
+	writeJSON(w, 200, reply)
+}
+
+func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
+	d, body, ok := s.authDevice(w, r, smallBodyLimit)
+	if !ok {
+		return
+	}
+	defer s.mu.Unlock()
+	c := s.commands[r.PathValue("id")]
+	if c == nil || c.device != d.id || c.done {
+		writeError(w, 404, "not_found", "not a pending command of this device")
+		return
+	}
+	var res protocol.CommandResult
+	if err := decodeJSON(body, &res); err != nil {
+		writeError(w, 400, "bad_request", "body is not a command result")
+		return
+	}
+	c.done = true
+	d.results = append(d.results, res)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleUpload(limit int64) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		d, body, ok := s.authDevice(w, r, limit)
+		if !ok {
+			return
+		}
+		defer s.mu.Unlock()
+		id := r.PathValue("id")
+		if c := s.commands[id]; c == nil || c.device != d.id {
+			writeError(w, 404, "not_found", "not a command of this device")
+			return
+		}
+		s.uploads[id] = bytes.Clone(body)
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
+	_, _, ok := s.authDevice(w, r, smallBodyLimit)
+	if !ok {
+		return
+	}
+	defer s.mu.Unlock()
+	platform := r.URL.Query().Get("platform")
+	if platform == "" {
+		writeError(w, 400, "bad_request", "platform is required")
+		return
+	}
+	env, ok := s.releases[platform]
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, 200, env)
+}
