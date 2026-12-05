@@ -25,12 +25,25 @@ import (
 
 const fileName = "device.key"
 
+// ErrMissing is returned by Load when there is no device key.
+var ErrMissing = errors.New("devicekey: " + fileName + " is missing")
+
 // LoadOrCreate returns the device key stored in d, generating and saving one
 // first if none exists.
 func LoadOrCreate(d *state.Dir) (ed25519.PrivateKey, error) {
+	k, err := Load(d)
+	if errors.Is(err, ErrMissing) {
+		return create(d)
+	}
+	return k, err
+}
+
+// Load returns the device key stored in d, or ErrMissing when there is none.
+// A paired device uses it: a new key would not be the one its server knows.
+func Load(d *state.Dir) (ed25519.PrivateKey, error) {
 	b, err := os.ReadFile(d.Path(fileName))
 	if errors.Is(err, fs.ErrNotExist) {
-		return create(d)
+		return nil, ErrMissing
 	}
 	if err != nil {
 		return nil, fmt.Errorf("devicekey: read: %w", err)

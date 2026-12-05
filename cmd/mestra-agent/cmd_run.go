@@ -110,7 +110,8 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 	bundles, err := appbundle.NewStore(d, httpClient)
 	var media *cache.Cache
 	if err == nil {
-		media, err = cache.New(d, httpClient, 0)
+		// The app chooses what the cache fetches: its client never connects to this machine or a link-local address.
+		media, err = cache.New(d, cache.NewHTTPClient(http.ProxyFromEnvironment), 0)
 	}
 	var kv *store.Store
 	if err == nil {
@@ -135,6 +136,16 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 		}
 	}
 
+	// waitForOperator keeps the process up with the explanation on screen until the service is stopped or
+	// restarted (setup restarts it), instead of exiting and being started again every few seconds.
+	waitForOperator := func() int {
+		for {
+			if err := env.sleep(ctx, time.Hour); err != nil {
+				return 130
+			}
+		}
+	}
+
 	for {
 		p, paired, err := agent.LoadPairing(d)
 		if err != nil {
@@ -144,8 +155,9 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 		if !paired {
 			if *server == "" {
 				say("This device is not set up: it has no server address", "")
-				fmt.Fprintf(stderr, "mestra-agent: this device is not paired; give the server with --server or $%s\n", serverEnv)
-				return 2
+				fmt.Fprintf(stderr, "mestra-agent: this device is not paired; give the server with --server or $%s "+
+					"(sudo mestra-agent setup --server URL); waiting\n", serverEnv)
+				return waitForOperator()
 			}
 			say("Waiting for network", "")
 			show := func(code string) {
@@ -167,7 +179,15 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 		*server = p.ServerURL // a device that is removed pairs again with the same server
 		deviceID.Store(p.DeviceID)
 
-		key, err := devicekey.LoadOrCreate(d)
+		// A paired device never makes a new key: its server knows the old one, and a new one would only be
+		// refused.
+		key, err := devicekey.Load(d)
+		if errors.Is(err, devicekey.ErrMissing) {
+			say("This device's key is missing. Reset it to pair again", "")
+			fmt.Fprintf(stderr, "mestra-agent: this device is paired (%s) but its key (device.key) is missing; "+
+				"run 'sudo mestra-agent reset --yes' to pair again as a new device; waiting\n", agent.PairingFile)
+			return waitForOperator()
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "mestra-agent: %v\n", err)
 			return 1
@@ -183,6 +203,7 @@ func runRun(ctx context.Context, args []string, stdout, stderr io.Writer, env ru
 			State:   d,
 			Bundles: bundles,
 			Cache:   media,
+			Store:   kv,
 			Local:   local,
 			Ops:     ops,
 			Kiosk:   kiosk,

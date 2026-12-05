@@ -177,3 +177,25 @@ func TestConcurrentPuts(t *testing.T) {
 		t.Fatal("value lost")
 	}
 }
+
+func TestWipeDeletesEveryValue(t *testing.T) {
+	t.Parallel()
+	s, d := open(t)
+	for _, k := range []string{"a", "b"} {
+		if err := s.Put(k, []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Wipe(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.Get("a"); ok {
+		t.Fatal("a value survived the wipe")
+	}
+	if _, err := os.Stat(d.Path("store")); !os.IsNotExist(err) {
+		t.Fatalf("store/ after a wipe: %v", err)
+	}
+	if err := s.Put("c", []byte("v")); err != nil {
+		t.Fatalf("put after a wipe: %v", err)
+	}
+}

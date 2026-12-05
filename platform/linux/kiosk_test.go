@@ -523,3 +523,36 @@ func TestWithoutAStatusPageTheAppIsOpenedAnyway(t *testing.T) {
 		t.Fatalf("browser on %q", got)
 	}
 }
+
+func TestResetProfileStopsTheBrowserAndEmptiesItsProfile(t *testing.T) {
+	t.Parallel()
+	profile := filepath.Join(t.TempDir(), "chromium")
+	for _, p := range []string{"Default/Local Storage/leveldb", "Default/IndexedDB", "Default/Service Worker"} {
+		if err := os.MkdirAll(filepath.Join(profile, p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(profile, "Default", "Cookies"), []byte("session=previous-operator"), 0o600)
+	k, r := kioskWith(t, KioskConfig{ProfileDir: profile, FreePort: func() (int, error) { return 1, nil }})
+	if err := k.Show(t.Context(), "http://127.0.0.1:5000/a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.ResetProfile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.all(); got[len(got)-1] != "systemctl stop mestra-agent-kiosk.service" {
+		t.Fatalf("commands %q: the browser was not stopped", got)
+	}
+	es, err := os.ReadDir(profile)
+	if err != nil || len(es) != 0 {
+		t.Fatalf("profile after the reset: %v %v", es, err)
+	}
+	if err := k.Restart(t.Context()); err == nil {
+		t.Fatal("Restart after a reset reopened the previous operator's page")
+	}
+	// A missing profile is not an error.
+	k2, _ := kioskWith(t, KioskConfig{ProfileDir: filepath.Join(t.TempDir(), "none")})
+	if err := k2.ResetProfile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}

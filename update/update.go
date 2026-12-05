@@ -144,8 +144,12 @@ func (u *Updater) ConfirmHealthy() error {
 	if cur, ok := u.l.Current(); ok {
 		keep = append(keep, cur)
 	}
-	// The version it replaced stays, as the way back for the next bad update.
+	// The version it replaced stays, as the way back for the next bad update, and so does the version the
+	// package installed: its files belong to the package.
 	keep = append(keep, r.From)
+	if pkg, ok := u.l.Packaged(); ok {
+		keep = append(keep, pkg)
+	}
 	return u.l.Prune(keep...)
 }
 

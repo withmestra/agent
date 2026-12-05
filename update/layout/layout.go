@@ -31,8 +31,10 @@ import (
 const (
 	VersionsDir = "versions"
 	CurrentLink = "current"
-	RecordFile  = "update.json"
-	BinaryName  = "mestra-agent"
+	// PackagedLink names the version the installed package carries; the package owns it.
+	PackagedLink = "packaged"
+	RecordFile   = "update.json"
+	BinaryName   = "mestra-agent"
 
 	stagePrefix = ".tmp-"
 	linkTemp    = ".current-new"
@@ -111,7 +113,18 @@ func (l Layout) Complete(v string) bool {
 // Current is the version the current link names. ok is false when there is no link, it does not have the
 // shape this package makes, or it names an unsafe version. It does not check that the version is complete.
 func (l Layout) Current() (version string, ok bool) {
-	target, err := os.Readlink(filepath.Join(l.Root, CurrentLink))
+	return l.linkVersion(CurrentLink)
+}
+
+// Packaged returns the version the installed package carries (the packaged link), if there is one. Pruning
+// never removes it: the package owns its files.
+func (l Layout) Packaged() (version string, ok bool) {
+	return l.linkVersion(PackagedLink)
+}
+
+// linkVersion reads a link of the form versions/<version>/mestra-agent and returns the version.
+func (l Layout) linkVersion(name string) (version string, ok bool) {
+	target, err := os.Readlink(filepath.Join(l.Root, name))
 	if err != nil {
 		return "", false
 	}

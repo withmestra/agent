@@ -68,10 +68,13 @@ type ref struct {
 	Version string `json:"version,omitempty"`
 }
 
-// meta is the content of apps/current.json.
+// meta is the content of apps/current.json. RolledBack is the hash of the bundle the last rollback went back
+// from; it is kept until a different bundle is installed, so the agent does not install it again, even after a
+// restart.
 type meta struct {
-	Current *ref `json:"current,omitempty"`
-	Good    *ref `json:"good,omitempty"`
+	Current    *ref   `json:"current,omitempty"`
+	Good       *ref   `json:"good,omitempty"`
+	RolledBack string `json:"rolled_back,omitempty"`
 }
 
 // Store is the set of installed bundles under the state directory's apps/.
@@ -184,6 +187,9 @@ func (s *Store) Install(ctx context.Context, app protocol.App) (string, error) {
 	s.mu.Lock()
 	m := s.load()
 	m.Current = target
+	if m.RolledBack != app.SHA256 {
+		m.RolledBack = "" // the config named another bundle
+	}
 	if err := s.state.WriteJSON(metaFile, m); err != nil {
 		s.mu.Unlock()
 		return "", fmt.Errorf("appbundle: %w", err)
@@ -293,19 +299,76 @@ func (s *Store) MarkGood(sha string) error {
 	})
 }
 
-// Rollback makes the last good bundle current again. It reports false, with
-// no error, when there is no good bundle other than the current one.
+// Rollback makes the last good bundle current again and records the bundle it
+// went back from (see RolledBack). It reports false, with no error, when there
+// is no good bundle other than the current one.
 func (s *Store) Rollback() (bool, error) {
 	var done bool
 	err := s.withMeta(func(m *meta) (bool, error) {
 		if !s.complete(m.Good) || (m.Current != nil && m.Current.SHA256 == m.Good.SHA256) {
 			return false, nil
 		}
+		if m.Current != nil {
+			m.RolledBack = m.Current.SHA256
+		}
 		m.Current = m.Good
 		done = true
 		return true, nil
 	})
 	return done, err
+}
+
+// RolledBack returns the hash of the bundle the last rollback went back from,
+// or "" when there is none or a different bundle has been installed since.
+// It survives a restart.
+func (s *Store) RolledBack() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.load().RolledBack
+}
+
+// ForgetRolledBack clears the record of the rolled-back bundle, when the
+// config has moved on to an app that is not a bundle.
+func (s *Store) ForgetRolledBack() error {
+	return s.withMeta(func(m *meta) (bool, error) {
+		if m.RolledBack == "" {
+			return false, nil
+		}
+		m.RolledBack = ""
+		return true, nil
+	})
+}
+
+// Wipe deletes every installed bundle, download and record, for a device that
+// is reset or removed: nothing of the previous operator's apps is kept. An
+// install in progress is waited for (the caller cancels it first).
+func (s *Store) Wipe() error {
+	s.installMu.Lock()
+	defer s.installMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return wipeDir(s.root)
+}
+
+// wipeDir removes everything inside dir, leaving dir itself.
+func wipeDir(dir string) error {
+	es, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("appbundle: %w", err)
+	}
+	var errs []error
+	for _, e := range es {
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("appbundle: %w", err)
+	}
+	return nil
 }
 
 // pruneLocked moves every bundle, download and scratch file except the

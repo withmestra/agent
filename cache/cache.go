@@ -57,6 +57,7 @@ type Cache struct {
 	max    int64
 
 	mu       sync.Mutex
+	gen      uint64 // counts wipes; a download that started before one is dropped
 	clock    uint64 // use counter: higher is more recent; no wall clock involved
 	entries  map[string]*stored
 	inflight map[string]*call
@@ -202,6 +203,9 @@ func (c *Cache) Add(ctx context.Context, url string) (Entry, error) {
 }
 
 func (c *Cache) download(ctx context.Context, id, url string) (Entry, error) {
+	c.mu.Lock()
+	gen := c.gen
+	c.mu.Unlock()
 	// The download runs unlocked so one slow file does not block other callers.
 	sha, size, err := fetch.Download(ctx, c.client, url, c.file(id), "", c.max)
 	if err != nil {
@@ -209,6 +213,10 @@ func (c *Cache) download(ctx context.Context, id, url string) (Entry, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen != gen {
+		os.Remove(c.file(id))
+		return Entry{}, errors.New("cache: the cache was wiped during the download")
+	}
 	e := &stored{Entry: Entry{ID: id, URL: url, Size: size, SHA256: sha, LocalPath: c.file(id)}}
 	c.touch(e)
 	if err := c.makeRoom(size); err != nil {
@@ -271,6 +279,30 @@ func (c *Cache) Delete(id string) error {
 		return fmt.Errorf("cache: %w", err)
 	}
 	if err := os.Remove(e.LocalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cache: %w", err)
+	}
+	return nil
+}
+
+// Wipe deletes every cached file, partial download and the index, for a device that is reset or removed:
+// nothing of the previous operator's media is kept. A download in progress is dropped when it finishes.
+func (c *Cache) Wipe() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gen++
+	c.entries = map[string]*stored{}
+	c.clock = 0
+	es, err := os.ReadDir(c.dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cache: %w", err)
+	}
+	var errs []error
+	for _, e := range es {
+		if err := os.RemoveAll(filepath.Join(c.dir, e.Name())); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("cache: %w", err)
 	}
 	return nil

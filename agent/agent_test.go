@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"withmestra.com/agent/appbundle"
+	"withmestra.com/agent/cache"
 	"withmestra.com/agent/client"
 	"withmestra.com/agent/device"
 	"withmestra.com/agent/devicekey"
@@ -33,6 +34,7 @@ import (
 	"withmestra.com/agent/panelctl"
 	"withmestra.com/agent/protocol"
 	"withmestra.com/agent/state"
+	"withmestra.com/agent/store"
 	"withmestra.com/panels"
 	"withmestra.com/panels/fakepanel"
 	"withmestra.com/panels/profile"
@@ -60,6 +62,7 @@ type fakeKiosk struct {
 	shows     []string
 	restarts  int
 	stops     int
+	resets    int
 	dead      bool // Alive reports false
 	onRestart func()
 	showErr   error
@@ -92,6 +95,12 @@ func (k *fakeKiosk) Stop(context.Context) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.stops++
+	return nil
+}
+func (k *fakeKiosk) ResetProfile(context.Context) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.resets++
 	return nil
 }
 func (k *fakeKiosk) last() string {
@@ -188,7 +197,7 @@ func newBundleHost(t *testing.T) *bundleHost {
 	}))
 	t.Cleanup(h.ts.Close)
 	t.Cleanup(h.letGo) // runs before the server is closed
-	for _, name := range []string{"a", "b"} {
+	for _, name := range []string{"a", "b", "c"} {
 		z := zipBytes(t, "<html>app "+name+"</html>")
 		files[name+".zip"] = z
 		sum := sha256.Sum256(z)
@@ -746,6 +755,36 @@ func TestRollbackShowsTheLastGoodBundle(t *testing.T) {
 	if st := r.status(); st.App.Kind != protocol.AppBundle || st.App.Version != "v-a" {
 		t.Fatalf("status after rollback = %+v", st.App)
 	}
+
+	// The agent restarts (a reboot, a crash, an update) with the config still naming the bad bundle. It shows
+	// the last good one and does not download the bad one again.
+	fetched := r.host.count("b.zip")
+	shows := r.kiosk.count()
+	b := r.newAgent()
+	expectCanceled(t, r.run(b, 4, nil))
+	if _, v := b.o.Bundles.Current(); v != "v-a" {
+		t.Fatalf("after a restart the rolled back bundle was installed again: %q", v)
+	}
+	if got := r.host.count("b.zip"); got != fetched {
+		t.Fatalf("the rolled back bundle was downloaded again after a restart (%d times)", got-fetched)
+	}
+	if r.kiosk.count() != shows+1 || !strings.Contains(r.kiosk.last(), "?v="+r.host.apps["a"].SHA256[:12]) {
+		t.Fatalf("after a restart the screen shows %q", r.kiosk.last())
+	}
+	if !strings.Contains(b.LastError(), "rolled back") {
+		t.Fatalf("last_error = %q", b.LastError())
+	}
+
+	// A config naming a different bundle is installed, and clears the record.
+	r.kiosk.dead = false
+	r.set(r.host.apps["c"], protocol.Settings{})
+	expectCanceled(t, r.run(b, 4, nil))
+	if _, v := b.o.Bundles.Current(); v != "v-c" {
+		t.Fatalf("a different bundle after the rollback was not installed: %q", v)
+	}
+	if b.o.Bundles.RolledBack() != "" {
+		t.Fatal("the rolled-back record outlived a different bundle")
+	}
 }
 
 // Rollback is called by the watchdog while the loop runs; this runs it alongside the loop's own work.
@@ -917,9 +956,24 @@ func TestOnlyThirtyTwoCommandsPerReplyAreRun(t *testing.T) {
 func TestSignedRemovalErasesTheIdentityAndEndsRun(t *testing.T) {
 	t.Parallel()
 	r := newLoopRig(t)
-	a := r.newAgent()
+	r.set(r.host.apps["a"], protocol.Settings{})
+	media, err := cache.New(r.dir, r.host.ts.Client(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := store.New(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := kv.Put("operator-secret", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := media.Add(t.Context(), r.host.apps["b"].URL); err != nil {
+		t.Fatal(err)
+	}
+	a := r.newAgent(func(o *Options) { o.Cache, o.Store = media, kv })
 	n := 0
-	err := r.run(a, 40, func(i int) {
+	err = r.run(a, 40, func(i int) {
 		n = i
 		if i == 2 {
 			// The server keeps answering heartbeats with the same etag; only the periodic config check can
@@ -938,6 +992,50 @@ func TestSignedRemovalErasesTheIdentityAndEndsRun(t *testing.T) {
 	for _, name := range []string{PairingFile, ConfigFile, "device.key"} {
 		if _, err := os.Stat(r.dir.Path(name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s survived the removal: %v", name, err)
+		}
+	}
+	// The previous operator's data goes with it: the bundle, the media, the store and the browser profile.
+	if dir, _ := a.o.Bundles.Current(); dir != "" {
+		t.Errorf("the bundle survived the removal: %s", dir)
+	}
+	if len(media.List()) != 0 {
+		t.Error("the media cache survived the removal")
+	}
+	if _, ok, _ := kv.Get("operator-secret"); ok {
+		t.Error("the store survived the removal")
+	}
+	for _, dir := range []string{"apps", "cache", "store"} {
+		if es, _ := os.ReadDir(r.dir.Path(dir)); len(es) != 0 {
+			t.Errorf("%s/ holds %d entries after the removal", dir, len(es))
+		}
+	}
+	if r.kiosk.resets != 1 {
+		t.Errorf("browser profile reset %d times, want 1", r.kiosk.resets)
+	}
+}
+
+func TestResetWipesThePreviousOperatorsData(t *testing.T) {
+	t.Parallel()
+	r := newLoopRig(t)
+	r.set(r.host.apps["a"], protocol.Settings{})
+	expectCanceled(t, r.run(r.newAgent(), 4, nil))
+	kv, _ := store.New(r.dir)
+	kv.Put("k", []byte("v"))
+	media, _ := cache.New(r.dir, r.host.ts.Client(), 1<<20)
+	media.Add(t.Context(), r.host.apps["b"].URL)
+	os.WriteFile(r.dir.Path("apps", "x.zip.part"), []byte("partial"), 0o600)
+	r.dir.WriteJSON(WatchdogFile, map[string]any{})
+	if err := Reset(r.dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{PairingFile, ConfigFile, "device.key", WatchdogFile} {
+		if _, err := os.Stat(r.dir.Path(name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s survived the reset: %v", name, err)
+		}
+	}
+	for _, dir := range []string{"apps", "cache", "store"} {
+		if es, _ := os.ReadDir(r.dir.Path(dir)); len(es) != 0 {
+			t.Errorf("%s/ holds %v after the reset", dir, es)
 		}
 	}
 }

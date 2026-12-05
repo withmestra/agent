@@ -7,11 +7,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +53,9 @@ type KioskConfig struct {
 	Offline func(message string) string
 	// Unit is the systemd unit that runs the browser. Default KioskUnitName.
 	Unit string
+	// ProfileDir is the browser's profile directory, which ResetProfile empties. Default: chromium in
+	// DefaultUnitConfig's KioskStateDir.
+	ProfileDir string
 	// Runner runs systemctl. Default ExecRunner.
 	Runner Runner
 	// Probe checks that the server of a page can be reached; an error means it cannot. Default: an HTTP GET
@@ -86,6 +92,9 @@ type Kiosk struct {
 func NewKiosk(cfg KioskConfig) *Kiosk {
 	if cfg.Unit == "" {
 		cfg.Unit = KioskUnitName
+	}
+	if cfg.ProfileDir == "" {
+		cfg.ProfileDir = filepath.Join(DefaultUnitConfig().KioskStateDir, "chromium")
 	}
 	if cfg.Runner == nil {
 		cfg.Runner = ExecRunner
@@ -324,6 +333,34 @@ func (k *Kiosk) Alive(ctx context.Context) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, k.cfg.AliveTimeout)
 	defer cancel()
 	return k.dt.responsive(ctx) == nil, nil
+}
+
+// ResetProfile stops the browser unit and empties the browser's profile directory: cookies, local storage,
+// IndexedDB, service workers and the HTTP cache of the previous operator's app. The directory itself stays, owned
+// by the kiosk user. The next Show starts the browser with a fresh profile.
+func (k *Kiosk) ResetProfile(ctx context.Context) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.stopWaitLocked()
+	k.want = ""
+	if err := k.systemctl(ctx, "stop"); err != nil {
+		return err
+	}
+	es, err := os.ReadDir(k.cfg.ProfileDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("linux: the browser profile: %w", err)
+	}
+	var errs []error
+	for _, e := range es {
+		errs = append(errs, os.RemoveAll(filepath.Join(k.cfg.ProfileDir, e.Name())))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("linux: empty the browser profile: %w", err)
+	}
+	return nil
 }
 
 // Stop closes the browser.

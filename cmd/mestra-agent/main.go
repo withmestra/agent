@@ -47,7 +47,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "setup":
 		return runSetup(args[1:], stdout, stderr, execRunner)
 	case "reset":
-		return runReset(args[1:], stdout, stderr)
+		return runReset(args[1:], stdout, stderr, resetSystemFor)
 	default:
 		fmt.Fprintf(stderr, "mestra-agent: unknown command %q\n%s", args[0], usage)
 		return 2

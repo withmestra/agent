@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +73,7 @@ type kiosk struct {
 	mu       sync.Mutex
 	shown    []string
 	restarts int
+	resets   int
 	dead     func(url string) bool
 }
 
@@ -99,6 +101,13 @@ func (k *kiosk) Alive(context.Context) (bool, error) {
 }
 
 func (k *kiosk) Stop(context.Context) error { return nil }
+
+func (k *kiosk) ResetProfile(context.Context) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.resets++
+	return nil
+}
 
 func (k *kiosk) last() string {
 	k.mu.Lock()
@@ -184,6 +193,8 @@ type rig struct {
 	kiosk   *kiosk
 	agent   *agent.Agent
 	updater *update.Updater
+	media   *cache.Cache
+	kv      *store.Store
 }
 
 // boot wires an agent the way the run command does, for the build called version.
@@ -221,7 +232,8 @@ func boot(t *testing.T, ctx context.Context, d *state.Dir, root, serverURL strin
 	cl := client.New(serverURL, key, p.DeviceID, clk.now)
 	r.updater = update.New(update.Options{Client: cl, HTTP: hc, ReleaseKeys: []ed25519.PublicKey{relKey},
 		Platform: platform, Version: version, Root: root})
-	r.agent, err = agent.New(agent.Options{Client: cl, Updater: r.updater, State: d, Bundles: r.bundles, Cache: media,
+	r.media, r.kv = media, kv
+	r.agent, err = agent.New(agent.Options{Client: cl, Updater: r.updater, State: d, Bundles: r.bundles, Cache: media, Store: kv,
 		Local: r.local, Ops: r.ops, Kiosk: r.kiosk, Panel: panel, Now: clk.now, Sleep: sleep})
 	if err != nil {
 		t.Fatal(err)
@@ -369,7 +381,8 @@ func TestJourney(t *testing.T) {
 	newBuild := []byte("the next agent build")
 	files := http.NewServeMux()
 	files.HandleFunc("/good.zip", func(w http.ResponseWriter, _ *http.Request) { w.Write(good.zip) })
-	files.HandleFunc("/bad.zip", func(w http.ResponseWriter, _ *http.Request) { w.Write(bad.zip) })
+	var badFetches atomic.Int32
+	files.HandleFunc("/bad.zip", func(w http.ResponseWriter, _ *http.Request) { badFetches.Add(1); w.Write(bad.zip) })
 	files.HandleFunc("/agent-0.2.0", func(w http.ResponseWriter, _ *http.Request) { w.Write(newBuild) })
 	tls := httptest.NewTLSServer(files)
 	defer tls.Close()
@@ -592,5 +605,72 @@ func TestJourney(t *testing.T) {
 	}
 	if got := r2.agent.CurrentApp(); got.SHA256 != good.sha {
 		t.Errorf("the agent's app after the rollback is %+v", got)
+	}
+	cancel2()
+
+	// Phase 3: the agent starts again (a reboot) while the config still names the bad bundle. It shows the last
+	// good bundle and never downloads the bad one again.
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	drv3 := &driver{t: t, clk: clk, cancel: cancel3}
+	r3 := boot(t, ctx3, d, root, ts.URL, clk, drv3.sleep, hc, srv.ReleasePublicKey(), "0.2.0")
+	fetched := badFetches.Load()
+	beats := 0
+	drv3.steps = []func(context.Context) bool{
+		func(context.Context) bool { beats++; return beats > 5 },
+	}
+	if err := r3.agent.Run(ctx3); !errors.Is(err, context.Canceled) {
+		t.Fatalf("third Run returned %v", err)
+	}
+	if !shows(r3, "?v="+good.sha[:12]) {
+		t.Errorf("after a restart the kiosk shows %q, want the last good bundle", r3.kiosk.last())
+	}
+	if got := badFetches.Load(); got != fetched {
+		t.Errorf("the rolled back bundle was downloaded again after a restart")
+	}
+	if dir, _ := r3.bundles.Current(); filepath.Base(dir) != good.sha {
+		t.Errorf("current bundle after a restart is %s", filepath.Base(dir))
+	}
+	cancel3()
+
+	// Phase 4: the server removes the device with a signed removal. The agent erases its identity and everything
+	// the operator's apps left: bundles, cached media, stored values and the browser profile.
+	ctx4, cancel4 := context.WithCancel(context.Background())
+	defer cancel4()
+	drv4 := &driver{t: t, clk: clk, cancel: cancel4}
+	r4 := boot(t, ctx4, d, root, ts.URL, clk, drv4.sleep, hc, srv.ReleasePublicKey(), "0.2.0")
+	if err := r4.kv.Put("operator-note", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r4.media.Add(context.Background(), tls.URL+"/good.zip"); err != nil {
+		t.Fatal(err)
+	}
+	drv4.steps = []func(context.Context) bool{
+		func(context.Context) bool {
+			if err := srv.Remove(id); err != nil {
+				t.Fatal(err)
+			}
+			adm.do("POST", "/admin/devices/"+id+"/commands", protocol.Command{Action: protocol.ActionRefetch})
+			return true
+		},
+		func(context.Context) bool { return false }, // the removal ends Run
+	}
+	if err := r4.agent.Run(ctx4); !errors.Is(err, agent.ErrRemoved) {
+		t.Fatalf("fourth Run returned %v, want ErrRemoved", err)
+	}
+	if _, ok, _ := agent.LoadPairing(d); ok {
+		t.Error("the pairing survived the removal")
+	}
+	if dir, _ := r4.bundles.Current(); dir != "" {
+		t.Errorf("a bundle survived the removal: %s", dir)
+	}
+	if len(r4.media.List()) != 0 {
+		t.Error("cached media survived the removal")
+	}
+	if _, ok, _ := r4.kv.Get("operator-note"); ok {
+		t.Error("a stored value survived the removal")
+	}
+	if r4.kiosk.resets != 1 {
+		t.Errorf("the browser profile was reset %d times, want 1", r4.kiosk.resets)
 	}
 }

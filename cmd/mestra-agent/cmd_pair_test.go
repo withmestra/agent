@@ -104,13 +104,13 @@ func TestResetCommand(t *testing.T) {
 		}
 	}
 	var out, errb bytes.Buffer
-	if code := runReset([]string{"--state", dir}, &out, &errb); code != 2 {
+	if code := runReset([]string{"--state", dir}, &out, &errb, noResetSystem); code != 2 {
 		t.Fatalf("without --yes: exit %d, want 2", code)
 	}
 	if _, err := os.Stat(d.Path(agent.PairingFile)); err != nil {
 		t.Fatal("erased without confirmation")
 	}
-	if code := runReset([]string{"--yes", "--state", dir}, &out, &errb); code != 0 {
+	if code := runReset([]string{"--yes", "--state", dir}, &out, &errb, noResetSystem); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errb.String())
 	}
 	for _, f := range []string{agent.PairingFile, agent.ConfigFile, "device.key", agent.PendingFile} {

@@ -134,6 +134,17 @@ func (s *Store) Delete(key string) error {
 	return nil
 }
 
+// Wipe deletes every value, for a device that is reset or removed: nothing the previous operator's app stored
+// is kept.
+func (s *Store) Wipe() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.RemoveAll(s.state.Path("store")); err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	return nil
+}
+
 // sizes returns the total size of all values and the size of key's current value.
 func (s *Store) sizes(key string) (total, own int64, err error) {
 	es, err := os.ReadDir(s.state.Path("store"))

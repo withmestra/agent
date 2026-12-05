@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -22,8 +23,9 @@ import (
 )
 
 type recordingKiosk struct {
-	mu    sync.Mutex
-	shown []string
+	mu     sync.Mutex
+	shown  []string
+	resets int
 }
 
 func (k *recordingKiosk) Show(_ context.Context, u string) error {
@@ -35,6 +37,12 @@ func (k *recordingKiosk) Show(_ context.Context, u string) error {
 func (k *recordingKiosk) Restart(context.Context) error       { return nil }
 func (k *recordingKiosk) Alive(context.Context) (bool, error) { return true, nil }
 func (k *recordingKiosk) Stop(context.Context) error          { return nil }
+func (k *recordingKiosk) ResetProfile(context.Context) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.resets++
+	return nil
+}
 
 func (k *recordingKiosk) last() string {
 	k.mu.Lock()
@@ -181,10 +189,13 @@ func TestRunPairsShowsTheAppAndPairsAgainAfterRemoval(t *testing.T) {
 
 func TestRunWithoutAServerAddressWhenNotPaired(t *testing.T) {
 	t.Setenv(serverEnv, "")
-	env, kiosk := testEnv(newFakeClock(), func(context.Context, time.Duration) error { return context.Canceled })
+	// The agent waits with the explanation on screen instead of exiting (and being restarted every few seconds);
+	// the test's sleep ends the wait as stopping the service would.
+	waits := 0
+	env, kiosk := testEnv(newFakeClock(), func(context.Context, time.Duration) error { waits++; return context.Canceled })
 	var out, errb bytes.Buffer
-	if code := runRun(context.Background(), []string{"--state", t.TempDir()}, &out, &errb, env); code != 2 {
-		t.Fatalf("exit %d, want 2", code)
+	if code := runRun(context.Background(), []string{"--state", t.TempDir()}, &out, &errb, env); code != 130 || waits != 1 {
+		t.Fatalf("exit %d after %d waits, want 130 after waiting", code, waits)
 	}
 	if !strings.Contains(errb.String(), "--server") {
 		t.Errorf("stderr %q does not say how to fix it", errb.String())
@@ -227,5 +238,34 @@ func TestRunArguments(t *testing.T) {
 		if code := runRun(context.Background(), args, &out, &errb, env); code != 2 {
 			t.Errorf("%s: exit %d, want 2", name, code)
 		}
+	}
+}
+
+// A paired device whose key is gone does not make a new one (the server would not know it): it says so and
+// waits for the operator to reset it.
+func TestRunPairedWithoutAKeyRefuses(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteJSON(agent.PairingFile, agent.Pairing{ServerURL: "https://server.example", DeviceID: "dev-1",
+		ServerKeys: []string{"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}); err != nil {
+		t.Fatal(err)
+	}
+	env, kiosk := testEnv(newFakeClock(), func(context.Context, time.Duration) error { return context.Canceled })
+	var out, errb bytes.Buffer
+	if code := runRun(context.Background(), []string{"--state", dir}, &out, &errb, env); code != 130 {
+		t.Fatalf("exit %d; stderr %s", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "device.key") || !strings.Contains(errb.String(), "reset") {
+		t.Errorf("stderr %q does not explain it", errb.String())
+	}
+	if _, err := os.Stat(d.Path("device.key")); !os.IsNotExist(err) {
+		t.Fatalf("a new key was made: %v", err)
+	}
+	if !strings.Contains(kiosk.last(), "/offline#") || !strings.Contains(kiosk.last(), "key") {
+		t.Errorf("the screen shows %q", kiosk.last())
 	}
 }

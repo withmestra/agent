@@ -149,11 +149,12 @@ func (w *Watchdog) save() error {
 	return w.o.State.WriteJSON(WatchdogFile, w.saved)
 }
 
-// restartsWithin counts the restarts of key less than window ago.
+// restartsWithin counts the restarts of key less than window ago. A record from the future (the clock was wrong
+// when it was written, or has been set back since) does not count.
 func (w *Watchdog) restartsWithin(key string, window time.Duration) int {
 	now, n := w.now(), 0
 	for _, r := range w.saved.Restarts {
-		if r.App == key && now.Sub(r.At) < window {
+		if r.App == key && !r.At.After(now) && now.Sub(r.At) < window {
 			n++
 		}
 	}
@@ -213,8 +214,8 @@ func (w *Watchdog) restart(ctx context.Context, app protocol.App, key string) er
 	// Records outside every window are dropped, and the list is bounded.
 	kept := w.saved.Restarts[:0:0]
 	for _, r := range w.saved.Restarts {
-		if now.Sub(r.At) < max(rebootWindow, rollbackWindow) {
-			kept = append(kept, r)
+		if !r.At.After(now) && now.Sub(r.At) < max(rebootWindow, rollbackWindow) {
+			kept = append(kept, r) // records from the future are dropped with the old ones
 		}
 	}
 	kept = append(kept, restartRecord{App: key, At: now})

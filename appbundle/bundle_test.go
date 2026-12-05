@@ -509,3 +509,78 @@ func TestNewStoreRemovesTrash(t *testing.T) {
 		t.Fatal("trash not removed")
 	}
 }
+
+func TestRolledBackIsRememberedUntilAnotherBundleIsInstalled(t *testing.T) {
+	t.Parallel()
+	za, zb, zc := goodZip(t, "a"), goodZip(t, "b"), goodZip(t, "c")
+	sa, sb, sc := serve(t, za), serve(t, zb), serve(t, zc)
+	s, d := newStore(t, sa)
+	a := appFor(sa.URL, za, "a")
+	if _, err := s.Install(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkGood(a.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	s.client = sb.Client()
+	b := appFor(sb.URL, zb, "b")
+	if _, err := s.Install(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	if s.RolledBack() != "" {
+		t.Fatal("a record before any rollback")
+	}
+	if ok, err := s.Rollback(); !ok || err != nil {
+		t.Fatalf("rollback: %v %v", ok, err)
+	}
+	if s.RolledBack() != b.SHA256 {
+		t.Fatalf("rolled back = %q, want b", s.RolledBack())
+	}
+	// A restart: the record is on disk.
+	s2, err := NewStore(d, sc.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.RolledBack() != b.SHA256 {
+		t.Fatalf("after reopening, rolled back = %q", s2.RolledBack())
+	}
+	// Installing a different bundle clears it.
+	if _, err := s2.Install(t.Context(), appFor(sc.URL, zc, "c")); err != nil {
+		t.Fatal(err)
+	}
+	if s2.RolledBack() != "" {
+		t.Fatalf("record kept after a different bundle: %q", s2.RolledBack())
+	}
+	// ForgetRolledBack clears it too (the config moved to a URL app).
+	if ok, _ := s2.Rollback(); !ok {
+		t.Fatal("no rollback to a")
+	}
+	if err := s2.ForgetRolledBack(); err != nil || s2.RolledBack() != "" {
+		t.Fatalf("ForgetRolledBack: %v %q", err, s2.RolledBack())
+	}
+}
+
+func TestWipeRemovesEveryBundle(t *testing.T) {
+	t.Parallel()
+	z := goodZip(t, "a")
+	srv := serve(t, z)
+	s, _ := newStore(t, srv)
+	if _, err := s.Install(t.Context(), appFor(srv.URL, z, "a")); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(s.root, "partial.zip.part"), []byte("x"), 0o600)
+	if err := s.Wipe(); err != nil {
+		t.Fatal(err)
+	}
+	if dir, _ := s.Current(); dir != "" {
+		t.Fatalf("a bundle is still current: %s", dir)
+	}
+	es, err := os.ReadDir(s.root)
+	if err != nil || len(es) != 0 {
+		t.Fatalf("apps/ after a wipe: %v %v", es, err)
+	}
+	// The store still works.
+	if _, err := s.Install(t.Context(), appFor(srv.URL, z, "a")); err != nil {
+		t.Fatal(err)
+	}
+}

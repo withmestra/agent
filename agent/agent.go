@@ -26,6 +26,7 @@ import (
 	"withmestra.com/agent/panelctl"
 	"withmestra.com/agent/protocol"
 	"withmestra.com/agent/state"
+	"withmestra.com/agent/store"
 )
 
 // Kiosk is the browser the agent shows the app in. The platform supplies it.
@@ -38,6 +39,9 @@ type Kiosk interface {
 	Alive(ctx context.Context) (bool, error)
 	// Stop closes the browser.
 	Stop(ctx context.Context) error
+	// ResetProfile closes the browser and erases its profile (cookies, storage, cache), for a device that is
+	// reset or removed. The next Show starts it afresh.
+	ResetProfile(ctx context.Context) error
 }
 
 const (
@@ -104,9 +108,12 @@ type Options struct {
 	State *state.Dir
 	// Bundles installs bundle apps. Without it a bundle app cannot be shown.
 	Bundles *appbundle.Store
-	// Cache is the media cache the local device API serves. The agent only holds it for the code that wires
-	// the parts together; it does not read it.
+	// Cache is the media cache the local device API serves. The agent does not read it; it wipes it when the
+	// server removes the device.
 	Cache *cache.Cache
+	// Store is the app's key-value store the local device API serves. The agent wipes it when the server
+	// removes the device.
+	Store *store.Store
 	// Local is the local server. Run starts it unless it is already running.
 	Local *localapi.Server
 	// Ops are the machine operations the commands and settings use.
@@ -147,7 +154,7 @@ type Agent struct {
 	// started is when Run began, the boot time on platforms that cannot report one.
 	started time.Time
 
-	// appMu guards the app fields below (want, haveWant, origin, rolledBack) and
+	// appMu guards the app fields below (want, haveWant, origin) and
 	// serialises showing an app: applyApp (on the loop's goroutine) and Rollback (the watchdog's). It is held
 	// across a bundle download, so it is kept apart from mu, which the status readers take.
 	appMu  sync.Mutex
@@ -161,25 +168,24 @@ type Agent struct {
 	backlog []protocol.Command // commands the round's time budget left for the next round
 
 	// Loop state: touched only by Run's goroutine, except the app fields guarded by appMu.
-	cfg        protocol.Config
-	haveCfg    bool
-	sched      *Schedule
-	schedOn    *bool // the display state the schedule last set
-	volWant    *int
-	volDone    bool
-	want       protocol.App
-	haveWant   bool
-	origin     string // the app origin handed to the local server
-	nextBeat   time.Time
-	dog        *Watchdog
-	nextWatch  time.Time
-	wait       time.Duration
-	beats      int
-	unknown    bool
-	fatal      error
-	seen       map[string]protocol.CommandResult
-	seenOrder  []string
-	rolledBack protocol.App // a bundle config that was rolled back and must not be installed again
+	cfg       protocol.Config
+	haveCfg   bool
+	sched     *Schedule
+	schedOn   *bool // the display state the schedule last set
+	volWant   *int
+	volDone   bool
+	want      protocol.App
+	haveWant  bool
+	origin    string // the app origin handed to the local server
+	nextBeat  time.Time
+	dog       *Watchdog
+	nextWatch time.Time
+	wait      time.Duration
+	beats     int
+	unknown   bool
+	fatal     error
+	seen      map[string]protocol.CommandResult
+	seenOrder []string
 
 	// Self-update (Run's goroutine only, except upd's own fields).
 	upd        *updateJob
@@ -310,9 +316,9 @@ func (a *Agent) restartsLastHour() int {
 }
 
 // Rollback makes the last bundle that was marked good the current app again and shows it, for the code that
-// watches the app. It reports false, with no error, when there is no earlier good bundle. The config that
-// asked for the bundle that was rolled back is not installed again; a different config is. It is safe to call
-// while Run is running.
+// watches the app. It reports false, with no error, when there is no earlier good bundle. The bundle that was
+// rolled back is not installed again, even after a restart, until the config names a different app (the bundle
+// store keeps the record). It is safe to call while Run is running.
 func (a *Agent) Rollback(ctx context.Context) (bool, error) {
 	if a.o.Bundles == nil {
 		return false, errors.New("agent: no bundle store")
@@ -328,7 +334,6 @@ func (a *Agent) Rollback(ctx context.Context) (bool, error) {
 	if err != nil || !ok {
 		return false, err
 	}
-	a.rolledBack = a.want
 	a.origin = ""
 	a.o.Local.SetAppOrigin("")
 	dir, version := a.o.Bundles.Current()
@@ -597,8 +602,12 @@ func (a *Agent) syncConfig(ctx context.Context) error {
 	cfg, changed, err := a.sync.Fetch(ctx)
 	switch {
 	case errors.Is(err, ErrRemoved):
-		a.log.Warn("the server removed this device; erasing the pairing")
+		a.log.Warn("the server removed this device; erasing the pairing and the previous operator's data")
 		a.stopInstall() // nothing may write to the state directory once it is erased
+		a.stopUpdate()
+		if werr := a.wipe(ctx); werr != nil {
+			a.log.Error("wipe failed", "error", werr)
+		}
 		if rerr := Reset(a.o.State); rerr != nil {
 			a.log.Error("reset failed", "error", rerr)
 		}
@@ -618,6 +627,35 @@ func (a *Agent) syncConfig(ctx context.Context) error {
 		a.applyConfig(ctx, cfg)
 	}
 	return err
+}
+
+// wipe erases what the previous operator left on the device: the browser profile, the installed bundles, the
+// media cache and the app's store. Reset then removes the identity and the files left on disk.
+func (a *Agent) wipe(ctx context.Context) error {
+	var errs []error
+	if err := a.o.Kiosk.ResetProfile(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("browser profile: %w", err))
+	}
+	if a.o.Bundles != nil {
+		if err := a.o.Bundles.Wipe(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if a.o.Cache != nil {
+		if err := a.o.Cache.Wipe(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if a.o.Store != nil {
+		if err := a.o.Store.Wipe(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	a.o.Local.SetAppOrigin("")
+	a.mu.Lock()
+	a.applied = protocol.App{}
+	a.mu.Unlock()
+	return errors.Join(errs...)
 }
 
 // applyConfig takes a config the device accepted into use: the settings first (they do not depend on the
@@ -776,10 +814,14 @@ func (a *Agent) applyAppLocked(ctx context.Context) (switched bool) {
 		a.cancelInstallLocked()
 		a.clearErr("app")
 	}
-	if a.inst != nil && (!a.haveWant || !sameApp(a.inst.app, a.want) || (a.rolledBack.Kind != "" && a.want == a.rolledBack)) {
+	rolledBack := a.haveWant && a.isRolledBack(a.want)
+	if a.inst != nil && (!a.haveWant || !sameApp(a.inst.app, a.want) || rolledBack) {
 		a.cancelInstallLocked() // the config moved on; a finished install nobody will use must not keep waking the loop
 	}
-	if !a.haveWant || (applied.Kind != "" && sameApp(a.want, applied)) || (a.rolledBack.Kind != "" && a.want == a.rolledBack) {
+	if rolledBack {
+		return a.showRolledBackLocked(ctx, applied)
+	}
+	if !a.haveWant || (applied.Kind != "" && sameApp(a.want, applied)) {
 		return false
 	}
 	app := a.want
@@ -855,8 +897,49 @@ func (a *Agent) applyAppLocked(ctx context.Context) (switched bool) {
 	a.mu.Lock()
 	a.applied = app
 	a.mu.Unlock()
-	a.rolledBack = protocol.App{}
+	if app.Kind != protocol.AppBundle && a.o.Bundles != nil {
+		// The config named another app: a bundle rolled back before may be tried again if it is named again.
+		if err := a.o.Bundles.ForgetRolledBack(); err != nil {
+			a.log.Warn("could not clear the rolled-back bundle", "error", err)
+		}
+	}
 	a.log.Info("showing app", "kind", app.Kind, "version", app.Version)
+	return true
+}
+
+// isRolledBack reports whether app is the bundle the watchdog last rolled back from, which is not installed or
+// shown again until the config names a different app.
+func (a *Agent) isRolledBack(app protocol.App) bool {
+	return app.Kind == protocol.AppBundle && a.o.Bundles != nil && app.SHA256 != "" && a.o.Bundles.RolledBack() == app.SHA256
+}
+
+// showRolledBackLocked handles a config that still names a bundle that was rolled back. The bundle on screen
+// stays; when nothing is on screen yet (the agent has just started), the current bundle (the last good one)
+// is shown. The status says why the config's bundle is not running.
+func (a *Agent) showRolledBackLocked(ctx context.Context, applied protocol.App) bool {
+	a.setErr("app", fmt.Errorf("app %s kept failing and was rolled back; showing the last good bundle until the config names another app", a.want.Version))
+	if applied.Kind != "" {
+		return false
+	}
+	dir, version := a.o.Bundles.Current()
+	if dir == "" {
+		return false
+	}
+	back := protocol.App{Kind: protocol.AppBundle, SHA256: filepath.Base(dir), Version: version}
+	target := a.bundleURL(back)
+	if target == "" {
+		return false
+	}
+	a.o.Local.SetAppOrigin("")
+	a.origin = ""
+	if err := a.o.Kiosk.Show(ctx, target); err != nil {
+		a.setErr("app", fmt.Errorf("show the last good bundle: %w", err))
+		return false
+	}
+	a.mu.Lock()
+	a.applied = back
+	a.mu.Unlock()
+	a.log.Info("showing the last good bundle", "version", version)
 	return true
 }
 

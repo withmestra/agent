@@ -361,3 +361,31 @@ func TestConcurrentAddsWithEvictionAndDelete(t *testing.T) {
 		t.Fatalf("cache holds %d bytes over its cap", total)
 	}
 }
+
+func TestWipeForgetsEverything(t *testing.T) {
+	t.Parallel()
+	srv := media(t)
+	c, d := open(t, srv, 10000)
+	e, err := c.Add(t.Context(), srv.URL+"/a.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(d.Path("cache"), "x.bin.part"), []byte("partial"), 0o600)
+	if err := c.Wipe(); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.List()) != 0 || c.Path(e.ID) != "" {
+		t.Fatal("entries survived the wipe")
+	}
+	if es, _ := os.ReadDir(d.Path("cache")); len(es) != 0 {
+		t.Fatalf("files survived the wipe: %v", es)
+	}
+	// A reopened cache is empty, and the cache still works.
+	c2, err := New(d, srv.Client(), 10000)
+	if err != nil || len(c2.List()) != 0 {
+		t.Fatalf("reopened: %v %v", c2.List(), err)
+	}
+	if _, err := c.Add(t.Context(), srv.URL+"/b.mp4"); err != nil {
+		t.Fatal(err)
+	}
+}

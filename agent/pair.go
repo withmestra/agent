@@ -94,7 +94,8 @@ func ForgetPending(d *state.Dir) error {
 // d, so after a restart Pair shows the same code and carries on polling. A code that expires is replaced: show
 // is called again with the new one. Network and server errors are retried with a delay that starts at one
 // second and doubles to one minute, through sleep; Pair returns only when paired, when ctx ends, or on an
-// error that retrying cannot fix. A new pairing never inherits an old config: the stored one is removed just
+// error that retrying cannot fix. A claim whose answer is not valid (no keys, a bad device id) is dropped and
+// pairing starts again with a new code, after a wait that grows the same way. A new pairing never inherits an old config: the stored one is removed just
 // before pairing.json is written.
 func Pair(ctx context.Context, c *client.Client, show func(code string), d *state.Dir, sleep Sleeper) error {
 	host, _ := os.Hostname()
@@ -104,7 +105,7 @@ func Pair(ctx context.Context, c *client.Client, show func(code string), d *stat
 		AgentVersion: Version,
 		Hostname:     host,
 	}
-	backoff := firstBackoff
+	backoff, badClaimWait := firstBackoff, firstBackoff
 	for {
 		started, resumed := loadPending(d, c.BaseURL(), req.PublicKey)
 		if !resumed {
@@ -143,7 +144,16 @@ func Pair(ctx context.Context, c *client.Client, show func(code string), d *stat
 			continue
 		}
 		if err := claimed.Validate(); err != nil {
-			return fmt.Errorf("pairing: the server's reply is not valid (run 'mestra-agent reset' before trying again): %w", err)
+			// The server claimed the code but its answer cannot be used. Nothing is stored; this pairing is
+			// dropped and a fresh one (a new code) is started after a wait that grows with each bad answer.
+			if err := ForgetPending(d); err != nil {
+				return err
+			}
+			if err := sleep(ctx, badClaimWait); err != nil {
+				return err
+			}
+			badClaimWait = min(badClaimWait*2, maxBackoff)
+			continue
 		}
 		if err := d.Remove(ConfigFile); err != nil {
 			return fmt.Errorf("pairing: %w", err)

@@ -218,6 +218,31 @@ func TestConfirmPrunesOlderVersionsAndStages(t *testing.T) {
 	}
 }
 
+// The version the package installed is never pruned, even two updates later: the package owns its files.
+func TestConfirmKeepsThePackagedVersion(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	r.install("0.9.0")
+	if err := os.Symlink(filepath.Join(layout.VersionsDir, "0.9.0", layout.BinaryName), filepath.Join(r.root, layout.PackagedLink)); err != nil {
+		t.Fatal(err)
+	}
+	r.offer("1.1.0")
+	if _, err := r.updater("1.0.0", nil).Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.updater("1.1.0", nil).ConfirmHealthy(); err != nil {
+		t.Fatal(err)
+	}
+	var left []string
+	entries, _ := os.ReadDir(filepath.Join(r.root, layout.VersionsDir))
+	for _, e := range entries {
+		left = append(left, e.Name())
+	}
+	if strings.Join(left, " ") != "0.9.0 1.0.0 1.1.0" {
+		t.Errorf("versions left: %v, want the packaged 0.9.0 kept", left)
+	}
+}
+
 func TestRefusedReleasesInstallNothing(t *testing.T) {
 	t.Parallel()
 	good := func(r *rig) protocol.Release { return r.offer("1.1.0") }

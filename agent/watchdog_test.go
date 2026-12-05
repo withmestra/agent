@@ -384,3 +384,32 @@ func TestWatchdogNeedsItsParts(t *testing.T) {
 		t.Fatal("no error without parts")
 	}
 }
+
+// Restarts recorded with a clock that was ahead (a machine with no battery clock that later synchronised) do not
+// count, and are dropped when the list is next written.
+func TestRestartsFromTheFutureDoNotCount(t *testing.T) {
+	t.Parallel()
+	r := newDogRig(t, dogV2)
+	r.bundles.rollbackTo = &dogV1
+	future := epoch.Add(24 * time.Hour)
+	var recs []restartRecord
+	for i := range 5 {
+		recs = append(recs, restartRecord{App: appKey(dogV2), At: future.Add(time.Duration(i) * time.Minute)})
+	}
+	if err := r.dir.WriteJSON(WatchdogFile, watchdogState{Restarts: recs}); err != nil {
+		t.Fatal(err)
+	}
+	r.restart()
+	r.kiosk.dead = true
+	r.tick(2) // one real restart
+	if r.kiosk.restarts != 1 || r.bundles.rollbacks != 0 || r.ops.Rebooted != 0 {
+		t.Fatalf("restarts %d, rollbacks %d, reboots %d: future records counted", r.kiosk.restarts, r.bundles.rollbacks, r.ops.Rebooted)
+	}
+	var saved watchdogState
+	if _, err := r.dir.ReadJSON(WatchdogFile, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Restarts) != 1 || saved.Restarts[0].At.After(r.clock.Now()) {
+		t.Fatalf("saved restarts %+v, want only the real one", saved.Restarts)
+	}
+}

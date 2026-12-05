@@ -289,13 +289,34 @@ func TestPairRefusesABadClaim(t *testing.T) {
 			defer ts.Close()
 			d, _ := state.Open(t.TempDir())
 			_, key, _ := ed25519.GenerateKey(rand.Reader)
-			err := Pair(context.Background(), client.New(ts.URL, key, "", time.Now), func(string) {}, d,
-				func(context.Context, time.Duration) error { return nil })
-			if err == nil {
-				t.Fatal("a bad claim was accepted")
+			// The bad claim is dropped and pairing starts over with a new code, after a wait that grows; the
+			// test stops it after three bad answers.
+			var waits []time.Duration
+			shown := 0
+			stop := errors.New("stop")
+			err := Pair(context.Background(), client.New(ts.URL, key, "", time.Now), func(string) { shown++ }, d,
+				func(_ context.Context, w time.Duration) error {
+					waits = append(waits, w)
+					if shown > 3 {
+						return stop
+					}
+					return nil
+				})
+			if !errors.Is(err, stop) {
+				t.Fatalf("Pair = %v, want it to keep going until stopped", err)
 			}
 			if _, ok, _ := LoadPairing(d); ok {
 				t.Fatal("pairing.json was written")
+			}
+			// Waits: poll, back off 1 s, poll, back off 2 s, poll, back off 4 s, poll.
+			var backoffs []time.Duration
+			for _, w := range waits {
+				if w != 5*time.Second {
+					backoffs = append(backoffs, w)
+				}
+			}
+			if !slices.Equal(backoffs, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}) {
+				t.Fatalf("waits %v", waits)
 			}
 		})
 	}

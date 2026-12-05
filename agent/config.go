@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 
@@ -75,16 +78,43 @@ func LoadConfig(d *state.Dir) (cfg protocol.Config, ok bool, err error) {
 	return cfg, true, nil
 }
 
-// Reset forgets the pairing in progress, the pairing, the stored config and the device key, so the device starts over with a new
-// identity. Other files in the state directory are left alone. It is not an error for any of them to be
-// missing.
+// operatorDirs are the directories, in the state directory, that hold what an operator's apps left: installed
+// bundles and their downloads, the media cache, and the app's store.
+var operatorDirs = []string{"apps", "cache", "store"}
+
+// Reset forgets the pairing in progress, the pairing, the stored config and the device key, so the device starts
+// over with a new identity, and erases what the previous operator left in the state directory: the installed
+// bundles and partial downloads, the media cache, the app's store and the watchdog's counts. The browser profile
+// is outside the state directory; the caller erases it (Kiosk.ResetProfile). It is not an error for any of them to
+// be missing. The agent must not be running (Run wipes its own parts before it calls Reset).
 func Reset(d *state.Dir) error {
-	for _, name := range []string{PendingFile, PairingFile, ConfigFile, deviceKeyFile} {
+	for _, name := range []string{PendingFile, PairingFile, ConfigFile, deviceKeyFile, WatchdogFile, RebootFile} {
 		if err := d.Remove(name); err != nil {
 			return fmt.Errorf("agent: reset: %w", err)
 		}
 	}
+	for _, dir := range operatorDirs {
+		if err := emptyDir(d.Path(dir)); err != nil {
+			return fmt.Errorf("agent: reset: %w", err)
+		}
+	}
 	return nil
+}
+
+// emptyDir removes everything inside dir and leaves dir itself, so code that holds its path keeps working.
+func emptyDir(dir string) error {
+	es, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range es {
+		errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
+	}
+	return errors.Join(errs...)
 }
 
 // Syncer fetches the device's signed config, refuses anything it must not act on, and keeps the last good one.
