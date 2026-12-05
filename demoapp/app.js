@@ -10,6 +10,8 @@ function readHandoff() {
     const b64 = m[1].replace(/-/g, "+").replace(/_/g, "/");
     const json = new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
     sessionStorage.setItem("mestra-agent", json);
+    // Take the token out of the address bar and the history entry.
+    history.replaceState(null, "", location.pathname + location.search);
   }
   const saved = sessionStorage.getItem("mestra-agent");
   return saved ? JSON.parse(saved) : null;

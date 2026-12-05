@@ -26,7 +26,7 @@ A bundle is a zip with `index.html` at its root. The config pins the zip's SHA-2
 needs an `https` address to download it from.
 
 ```sh
-(cd demoapp && zip -r ../demoapp.zip . -x README.md)
+(cd demoapp && zip ../demoapp.zip index.html app.js style.css)
 shasum -a 256 demoapp.zip          # sha256sum on Linux
 wc -c < demoapp.zip                # the size in bytes
 ```

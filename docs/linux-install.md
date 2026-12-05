@@ -73,10 +73,13 @@ sudo mestra-agent reset --yes            # forget the pairing; pair again as a n
 
 ## Removing
 
-`apt remove mestra-agent` stops and disables the services and leaves the device's key, config and the kiosk
-profile in place. `apt purge mestra-agent` deletes `/opt/mestra-agent`, `/etc/mestra-agent`,
-`/var/lib/mestra-agent` and `/var/lib/mestra-agent-kiosk`, and the `mestra-kiosk` user. A purged device pairs
-again as a new device.
+`apt remove mestra-agent` stops and disables the services and removes the package's files. It leaves the
+device's key, pairing and config (`/var/lib/mestra-agent`), the kiosk profile (`/var/lib/mestra-agent-kiosk`),
+`/etc/mestra-agent`, any version the agent installed itself under `/opt/mestra-agent/versions`, and the
+`mestra-kiosk` user, so installing again picks up where it left off.
+
+`apt purge mestra-agent` also deletes `/opt/mestra-agent`, `/etc/mestra-agent`, `/var/lib/mestra-agent`,
+`/var/lib/mestra-agent-kiosk` and the `mestra-kiosk` user. A purged device pairs again as a new device.
 
 ## Building the package
 
@@ -85,6 +88,6 @@ scripts/package-deb.sh 0.1.0 arm64          # writes dist/mestra-agent_0.1.0_arm
 ```
 
 The script builds the binaries and runs nfpm (a pinned version, fetched by `go run`). Set
-`MESTRA_AGENT_RELEASE_KEYS` to the comma separated release public keys to build into the agent so it can
+`MESTRA_AGENT_RELEASE_KEYS` to the comma separated list of release public keys to build into the agent so it can
 update itself. `go test ./packaging/...` builds a package and compares its file list with a golden list; it
 needs `dpkg-deb` and is skipped without it.

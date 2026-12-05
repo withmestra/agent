@@ -87,7 +87,7 @@ Two kinds of key keep a screen under its operator's control, and both are checke
   between the screen and the server cannot change what the screen shows. A server replaces its keys by signing
   a config that carries the new set.
 - **Release keys.** An agent can update itself, but only to a build the operator's release key has signed. The
-  public keys are built into the agent when it is made (`update.CompiledKeys`, set with `-ldflags`); an agent
+  public keys (a comma separated list) are built into the agent when it is made (`update.CompiledKeys`, set with `-ldflags`); an agent
   built with none never updates itself and says so in its status. Make a key and sign a build with
   `mestra-agent release keygen` and `mestra-agent release sign`. Build the agent with
   `-ldflags "-X main.version=<version>"`: `release sign` refuses a build whose embedded version differs from

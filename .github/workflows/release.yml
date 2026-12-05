@@ -21,8 +21,8 @@ jobs:
       - name: Build
         env:
           TAG: ${{ github.ref_name }}
-          # Public keys the agent trusts for self-update, a repository variable. Empty builds an agent that
-          # does not update itself.
+          # Public keys the agent trusts for self-update, comma separated, in a repository variable. Empty
+          # builds an agent that does not update itself.
           MESTRA_AGENT_RELEASE_KEYS: ${{ vars.MESTRA_AGENT_RELEASE_KEYS }}
         run: |
           set -euo pipefail
@@ -56,7 +56,7 @@ jobs:
             fi
             rm -rf "dist/$name" "$bin"
           done
-          (cd demoapp && zip -r -q "../dist/mestra-agent-demoapp_${TAG}.zip" . -x README.md)
+          (cd demoapp && zip -q "../dist/mestra-agent-demoapp_${TAG}.zip" index.html app.js style.css)
           (cd dist && sha256sum * > ../SHA256SUMS)
           mv SHA256SUMS dist/
           cat dist/SHA256SUMS
@@ -81,4 +81,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         # The builds are not signed. Release signing comes later.
-        run: gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag
+        run: |
+          pre=""
+          case "$TAG" in *-*) pre="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag $pre
