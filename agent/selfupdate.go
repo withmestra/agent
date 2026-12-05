@@ -7,7 +7,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"time"
+
+	"withmestra.com/agent/client"
 )
 
 // updateJob is a release check running in the background, so a download that takes minutes stops neither the
@@ -122,9 +125,14 @@ func (a *Agent) nextUpdateWake(now time.Time) time.Time {
 	return a.nextUpdate
 }
 
-// networkError reports whether err is the network failing (no route, refused, timed out, cut off) rather than
-// the server or the device refusing something.
+// networkError reports whether err is the network failing (no route, refused, timed out, cut off) or the
+// server being unwell (5xx, 429), rather than the server or the device refusing something. Neither says
+// anything against a new build.
 func networkError(err error) bool {
+	var se *client.StatusError
+	if errors.As(err, &se) {
+		return se.Status >= 500 || se.Status == http.StatusTooManyRequests
+	}
 	var ne net.Error
 	return errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }

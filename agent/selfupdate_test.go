@@ -262,7 +262,7 @@ func TestNewVersionWhoseConfigFetchKeepsBeingRefusedFailsAfterTheWindow(t *testi
 	r, a := updaterRig(t, f)
 	expectCanceled(t, r.run(a, 2, nil))
 	f.pending.Store(true)
-	r.configStatus.Store(500)
+	r.configStatus.Store(403)
 	b := r.newAgent(func(o *Options) { o.Updater = f })
 	start := r.clock.Now()
 	if err := r.run(b, 1000, nil); !errors.Is(err, ErrUnhealthy) {
@@ -276,6 +276,31 @@ func TestNewVersionWhoseConfigFetchKeepsBeingRefusedFailsAfterTheWindow(t *testi
 	}
 }
 
+// A server that is unwell (5xx, 429) says nothing against the new build: it stays pending, and confirms once
+// the server answers.
+func TestNewVersionStaysPendingWhileTheServerIsUnwell(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int32{500, 503, 429} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			t.Parallel()
+			f := &fakeUpdater{enabled: true}
+			r, a := updaterRig(t, f)
+			expectCanceled(t, r.run(a, 2, nil))
+			f.pending.Store(true)
+			r.configStatus.Store(status)
+			b := r.newAgent(func(o *Options) { o.Updater = f })
+			expectCanceled(t, r.run(b, 400, func(n int) {
+				if n == 399 {
+					r.configStatus.Store(0)
+				}
+			}))
+			if f.confirms.Load() != 1 {
+				t.Errorf("%d confirmations, want 1", f.confirms.Load())
+			}
+		})
+	}
+}
+
 func TestNetworkError(t *testing.T) {
 	t.Parallel()
 	refused := &url.Error{Op: "Get", URL: "https://x", Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}}
@@ -284,7 +309,10 @@ func TestNetworkError(t *testing.T) {
 		context.DeadlineExceeded:                    true,
 		fmt.Errorf("wrapped: %w", refused):          true,
 		io.ErrUnexpectedEOF:                         true,
-		&client.StatusError{Status: 500}:            false,
+		&client.StatusError{Status: 500}:            true,
+		&client.StatusError{Status: 429}:            true,
+		&client.StatusError{Status: 403}:            false,
+		&client.StatusError{Status: 404}:            false,
 		errors.New("config refused: bad signature"): false,
 		client.ErrBadReply:                          false,
 	} {
