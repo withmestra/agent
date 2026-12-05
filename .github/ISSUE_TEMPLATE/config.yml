@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/withmestra/agent/security/policy
+    about: Do not open a public issue. Use private vulnerability reporting; see SECURITY.md.
+  - name: Ask a question
+    url: https://github.com/withmestra/agent/discussions
+    about: For how-to questions and general discussion, use Discussions.

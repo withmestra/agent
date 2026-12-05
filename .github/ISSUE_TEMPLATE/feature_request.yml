@@ -1,0 +1,14 @@
+name: Feature request
+description: Something the agent should do, or a platform or screen it should support.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Do not paste anything private.
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need, and what are you trying to do?
+    validations:
+      required: true

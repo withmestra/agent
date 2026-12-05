@@ -35,8 +35,10 @@ contents:
     expand: true
     file_info:
       mode: 0755
+  # The package does not own the current link (a self-update moves it); the install script points it at
+  # `packaged` unless a newer version is already running.
   - src: versions/${VERSION}/mestra-agent
-    dst: /opt/mestra-agent/current
+    dst: /opt/mestra-agent/packaged
     type: symlink
     expand: true
   - src: /opt/mestra-agent/current

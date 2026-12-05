@@ -7,8 +7,8 @@ drwxr-xr-x root/root ./lib/systemd/system/
 -rw-r--r-- root/root ./lib/systemd/system/mestra-agent.service
 drwxr-xr-x root/root ./opt/
 drwxr-xr-x root/root ./opt/mestra-agent/
-l root/root ./opt/mestra-agent/current -> versions/1.2.3/mestra-agent
 -rwxr-xr-x root/root ./opt/mestra-agent/mestra-agent-launch
+l root/root ./opt/mestra-agent/packaged -> versions/1.2.3/mestra-agent
 drwxr-xr-x root/root ./opt/mestra-agent/versions/
 drwxr-xr-x root/root ./opt/mestra-agent/versions/1.2.3/
 -rwxr-xr-x root/root ./opt/mestra-agent/versions/1.2.3/mestra-agent

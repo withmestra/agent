@@ -1,0 +1,43 @@
+name: Bug report
+description: Something did not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Do not paste anything private: no site names, customer names, IP addresses, tokens or serial numbers you would not want shared. Replace them with placeholders. For a security problem, do not open an issue; see [SECURITY.md](https://github.com/withmestra/agent/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Agent version
+      description: Output of `mestra-agent version`.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and hardware
+      placeholder: Debian 12 on a Raspberry Pi 5
+    validations:
+      required: true
+  - type: dropdown
+    id: app
+    attributes:
+      label: App kind
+      options:
+        - URL app
+        - Bundle app
+        - None
+        - Not sure
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log (if relevant)
+      description: Output of `journalctl -u mestra-agent`. Check it for anything private before you paste it.
+      render: shell

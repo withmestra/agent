@@ -21,3 +21,28 @@ jobs:
       - name: Scrub internal references
         if: matrix.os == 'ubuntu-latest'
         run: scripts/scrub.sh
+  dco:
+    name: dco
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Every commit is signed off by its author
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "$BASE"
+          missing=0
+          for c in $(git rev-list "$BASE..$HEAD"); do
+            name=$(git show -s --format=%an "$c")
+            email=$(git show -s --format=%ae "$c")
+            body=$(git show -s --format=%B "$c")
+            if ! grep -qixF "Signed-off-by: $name <$email>" <<<"$body"; then
+              echo "::error::Commit $(git show -s --format='%h %s' "$c") has no 'Signed-off-by: $name <$email>' line. See CONTRIBUTING.md."
+              missing=1
+            fi
+          done
+          exit "$missing"

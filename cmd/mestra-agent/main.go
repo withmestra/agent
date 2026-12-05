@@ -17,7 +17,7 @@ import (
 // version is set at build time with -X main.version=...
 var version = "dev"
 
-const usage = "usage: mestra-agent <command>\n\ncommands:\n  run       run the agent (--server URL until paired, --state DIR)\n  pair      pair this device with a server (--server URL, --state DIR)\n  setup     set the server address and start the service (--server URL, --kiosk)\n  reset     forget the pairing and identity (--yes, --state DIR)\n  release   keygen and sign: make a release key and sign a build for self-update\n  version   print the version\n"
+const usage = "usage: mestra-agent <command>\n\ncommands:\n  run       run the agent (--server URL until paired, --state DIR)\n  pair      pair this device with a server (--server URL, --state DIR)\n  setup     set the server address and start the service (--server URL, --kiosk)\n  adopt-package  (used by the package) run the packaged version unless a newer one is installed\n  reset     forget the pairing and identity (--yes, --state DIR)\n  release   keygen and sign: make a release key and sign a build for self-update\n  version   print the version\n"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -42,6 +42,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runOnLinux(ctx, args[1:], stdout, stderr)
 	case "release":
 		return runRelease(args[1:], stdout, stderr)
+	case "adopt-package":
+		return runAdoptPackage(args[1:], stdout, stderr)
 	case "setup":
 		return runSetup(args[1:], stdout, stderr, execRunner)
 	case "reset":

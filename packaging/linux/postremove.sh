@@ -4,6 +4,10 @@ set -e
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
+# The current link is not part of the package; drop it if the removal left it dangling.
+if [ -L /opt/mestra-agent/current ] && [ ! -e /opt/mestra-agent/current ]; then
+    rm -f /opt/mestra-agent/current
+fi
 if [ "$1" = purge ]; then
     rm -rf /opt/mestra-agent /etc/mestra-agent /var/lib/mestra-agent /var/lib/mestra-agent-kiosk
     if getent passwd mestra-kiosk >/dev/null; then

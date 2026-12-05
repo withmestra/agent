@@ -14,6 +14,9 @@ for g in video audio render input; do
     fi
 done
 
+# Run the packaged version, unless the agent has updated itself past it.
+/opt/mestra-agent/packaged adopt-package || echo "mestra-agent: could not choose the version to run; the launcher will pick one at start" >&2
+
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
     systemctl enable mestra-agent.service || true

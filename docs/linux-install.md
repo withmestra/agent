@@ -44,7 +44,8 @@ claim the device. The server then gives it an app.
 | --- | --- |
 | `/opt/mestra-agent/mestra-agent-launch` | Starts the right version of the agent. Never updated by the agent. |
 | `/opt/mestra-agent/versions/<version>/mestra-agent` | The agent. A self-update adds another directory beside it. |
-| `/opt/mestra-agent/current` | A link to the version to run. |
+| `/opt/mestra-agent/current` | A link to the version to run. Made by the install script, not owned by the package. |
+| `/opt/mestra-agent/packaged` | A link to the version this package carries. |
 | `/usr/bin/mestra-agent` | A link to `current`, for `setup`, `pair`, `reset` and `release`. |
 | `/lib/systemd/system/mestra-agent.service` | The agent. Runs as root; started by the launcher. |
 | `/lib/systemd/system/mestra-agent-kiosk.service` | Chromium full screen in `cage`, as the `mestra-kiosk` user. The agent starts and restarts it; it is not enabled at boot. |
@@ -58,7 +59,8 @@ machine and writes its own updates; the browser, which loads the content, is the
 
 The versioned layout is what lets the agent update itself: it installs a new version beside the running one,
 moves `current`, and the launcher rolls back if the new version does not come up healthy. Installing a newer
-package replaces `current` with the version in the package.
+package moves `current` to the packaged version only when that is newer than the version it names, so a
+machine that has updated itself past the package keeps the newer build.
 
 ## Day to day
 
