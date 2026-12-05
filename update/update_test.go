@@ -527,3 +527,54 @@ func TestRootOf(t *testing.T) {
 		t.Error("a binary outside the layout has no root")
 	}
 }
+
+func TestInstalledCopyThatDiffersFromTheReleaseIsFetchedAgain(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	rel := r.offer("1.1.0")
+	r.install("1.1.0") // a complete directory with other bytes: damaged, or left by something else
+	if err := os.WriteFile(r.l.Binary("1.1.0"), []byte("not the build"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if installed, err := r.updater("1.0.0", nil).Check(context.Background()); err != nil || !installed {
+		t.Fatalf("Check = %v, %v", installed, err)
+	}
+	got, _ := os.ReadFile(r.l.Binary("1.1.0"))
+	if shaOf(got) != rel.SHA256 {
+		t.Error("the damaged copy was reused")
+	}
+}
+
+func TestIntactInstalledCopyIsReusedWithoutDownloading(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	r.offer("1.1.0")
+	r.install("1.1.0") // what a crash after the install step leaves
+	if installed, err := r.updater("1.0.0", nil).Check(context.Background()); err != nil || !installed {
+		t.Fatalf("Check = %v, %v", installed, err)
+	}
+	if r.hits.Load() != 0 {
+		t.Error("downloaded a version that was already installed")
+	}
+}
+
+func TestNoRoomMeansNoDownload(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	rel := r.offer("1.1.0")
+	u := New(Options{Client: r.src, HTTP: r.srv.Client(), ReleaseKeys: []ed25519.PublicKey{r.pub}, Platform: platform,
+		Version: "1.0.0", Root: r.root, FreeBytes: func(string) (int64, error) { return rel.Size - 1, nil }})
+	if installed, err := u.Check(context.Background()); installed || err == nil || !strings.Contains(err.Error(), "free") {
+		t.Fatalf("Check = %v, %v", installed, err)
+	}
+	if r.hits.Load() != 0 {
+		t.Error("started a download that cannot fit")
+	}
+	r.assertNothingInstalled()
+	// A reading that fails does not stop an update.
+	u = New(Options{Client: r.src, HTTP: r.srv.Client(), ReleaseKeys: []ed25519.PublicKey{r.pub}, Platform: platform,
+		Version: "1.0.0", Root: r.root, FreeBytes: func(string) (int64, error) { return 0, errors.New("no statfs") }})
+	if installed, err := u.Check(context.Background()); err != nil || !installed {
+		t.Fatalf("Check = %v, %v", installed, err)
+	}
+}

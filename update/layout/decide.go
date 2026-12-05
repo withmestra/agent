@@ -91,9 +91,6 @@ func (l Layout) Gather() Facts {
 // path is empty only when no complete version is installed.
 func (l Layout) Prepare() (path string, problems []error) {
 	f := l.Gather()
-	if !f.CurrentOK && !(f.HaveRec && f.Rec.State == StatePending) {
-		f.Best, f.BestOK = l.Best() // no pending version to avoid
-	}
 	p := Decide(f)
 	if p.Run == "" {
 		return "", []error{errNoVersion}

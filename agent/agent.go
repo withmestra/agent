@@ -519,7 +519,10 @@ func (a *Agent) beat(ctx context.Context) {
 		a.clearErr("server")
 		a.beats++
 		a.handleCommands(ctx, reply)
-		if a.fatal == nil && (reply.ConfigETag != a.storedETag() || a.beats%resyncEvery == 0) {
+		// A build waiting to confirm itself needs one successful config fetch in this run even when the
+		// server's etag matches the stored one (it does, right after an update), so it fetches until one works.
+		needFetch := !a.fetchedOK && a.updaterOn() && a.o.Updater.Pending()
+		if a.fatal == nil && (needFetch || reply.ConfigETag != a.storedETag() || a.beats%resyncEvery == 0) {
 			a.syncConfig(ctx)
 		}
 	}

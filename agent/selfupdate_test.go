@@ -178,20 +178,45 @@ func TestNewVersionWithADeadKioskIsNotConfirmedAndFailsAfterTheWindow(t *testing
 	}
 }
 
-func TestNewVersionThatCannotReachTheServerFailsEvenFromAStoredConfig(t *testing.T) {
+// Right after an update the server's etag matches the stored config: the new build must still fetch once.
+func TestNewVersionConfirmsFromAStoredConfigWithAMatchingETag(t *testing.T) {
 	t.Parallel()
 	f := &fakeUpdater{enabled: true}
 	r, a := updaterRig(t, f)
-	// An earlier run stored the config; this run's server is down.
+	expectCanceled(t, r.run(a, 2, nil)) // an earlier run stored the config
+	f.pending.Store(true)
+	b := r.newAgent(func(o *Options) { o.Updater = f })
+	expectCanceled(t, r.run(b, 3, nil))
+	if f.confirms.Load() != 1 {
+		t.Fatalf("%d confirmations, want 1", f.confirms.Load())
+	}
+}
+
+// A new build that is up but offline is not failing: it stays pending, however long, and confirms when the
+// network is back.
+func TestOfflineNewVersionStaysPendingUntilTheNetworkReturns(t *testing.T) {
+	t.Parallel()
+	f := &fakeUpdater{enabled: true}
+	r, a := updaterRig(t, f)
 	expectCanceled(t, r.run(a, 2, nil))
 	f.pending.Store(true)
 	r.down.Store(true)
 	b := r.newAgent(func(o *Options) { o.Updater = f })
-	if err := r.run(b, 1000, nil); !errors.Is(err, ErrUnhealthy) {
-		t.Fatalf("Run = %v, want ErrUnhealthy", err)
+	start := r.clock.Now()
+	err := r.run(b, 400, func(n int) {
+		if n == 399 {
+			r.down.Store(false) // back on the last rounds
+		}
+	})
+	expectCanceled(t, err)
+	if r.clock.Now().Sub(start) < 10*healthWindow {
+		t.Fatalf("only %v passed offline", r.clock.Now().Sub(start))
 	}
-	if f.confirms.Load() != 0 {
-		t.Error("confirmed without reaching the server")
+	if f.confirms.Load() != 1 {
+		t.Errorf("%d confirmations after the network returned, want 1", f.confirms.Load())
+	}
+	if f.checks.Load() != 0 {
+		t.Error("looked for another update while pending")
 	}
 }
 

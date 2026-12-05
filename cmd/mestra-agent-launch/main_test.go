@@ -264,3 +264,19 @@ func TestCrashDuringRollbackStillLeavesACompleteCurrent(t *testing.T) {
 		})
 	}
 }
+
+func TestRolledBackVersionIsNeverChosenToRepairABrokenLink(t *testing.T) {
+	t.Parallel()
+	l := layout.Layout{Root: t.TempDir()}
+	install(t, l, "1.0.0")
+	install(t, l, "1.1.0") // the bad one: complete on disk, highest
+	if err := l.WriteRecord(layout.Record{State: layout.StateRolledBack, From: "1.0.0", To: "1.1.0", Attempts: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, _ := start(t, l); f.path != l.Binary("1.0.0") {
+		t.Fatalf("runs %s", f.path)
+	}
+	if v, _ := l.Current(); v != "1.0.0" {
+		t.Errorf("current = %q", v)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"debug/buildinfo"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"withmestra.com/agent/protocol"
 )
@@ -22,7 +24,8 @@ const releaseUsage = `usage:
   mestra-agent release keygen --out FILE
       make a release key: the private key goes to FILE (mode 0600), the public key to FILE.pub and to stdout
   mestra-agent release sign --key FILE --version V --platform P --url URL --file BUILD
-      sign the build file BUILD and print the release envelope the server hands out
+      sign the build file BUILD and print the release envelope the server hands out. When BUILD is a Go build
+      made with -ldflags "-X main.version=V", V must equal --version; any other file is signed with a note
 `
 
 // runRelease is the release command: tools for whoever builds and signs agents. A fork makes its own key,
@@ -117,6 +120,9 @@ func releaseSign(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprint(stderr, releaseUsage)
 		return errUsage
 	}
+	if err := checkBuiltVersion(*file, *version, stderr); err != nil {
+		return err
+	}
 	key, err := loadReleaseKey(*keyFile)
 	if err != nil {
 		return err
@@ -145,4 +151,42 @@ func releaseSign(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintln(stdout, string(b))
 	return nil
+}
+
+// checkBuiltVersion refuses a build whose embedded version (set with -ldflags "-X main.version=...") is not the
+// version it is being signed as: an agent that runs as one version but is signed as another would offer itself
+// for update forever, or never. A file that is not a Go build, or was built without the flag, cannot be
+// checked; that is said, and the signature is made anyway.
+func checkBuiltVersion(file, version string, stderr io.Writer) error {
+	info, err := buildinfo.ReadFile(file)
+	if err != nil {
+		fmt.Fprintf(stderr, "mestra-agent: note: %s has no readable Go build information; its version was not checked against %s\n", file, version)
+		return nil
+	}
+	for _, s := range info.Settings {
+		if s.Key != "-ldflags" {
+			continue
+		}
+		if built, ok := ldflagsVersion(s.Value); ok {
+			if built != version {
+				return fmt.Errorf("%s was built as version %s, not %s", file, built, version)
+			}
+			return nil
+		}
+	}
+	fmt.Fprintf(stderr, "mestra-agent: note: %s was not built with -X main.version; its version was not checked against %s\n", file, version)
+	return nil
+}
+
+// ldflagsVersion finds the value given to -X main.version in a -ldflags string.
+func ldflagsVersion(flags string) (string, bool) {
+	_, rest, ok := strings.Cut(flags, "main.version=")
+	if !ok {
+		return "", false
+	}
+	end := strings.IndexAny(rest, " \t\"'")
+	if end < 0 {
+		end = len(rest)
+	}
+	return rest[:end], true
 }

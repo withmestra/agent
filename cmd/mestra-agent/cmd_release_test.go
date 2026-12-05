@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -188,5 +189,49 @@ func TestRunExitsWith75AfterAnUpdate(t *testing.T) {
 	}
 	if upd.checks != 1 {
 		t.Errorf("%d checks", upd.checks)
+	}
+}
+
+func TestLdflagsVersion(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"-s -w -X main.version=1.2.3":                   "1.2.3",
+		"-X main.version=0.1.0-rc.1 -X other.x=y":       "0.1.0-rc.1",
+		`-X "main.version=2.0.0"`:                       "2.0.0",
+		"-X withmestra.com/agent/update.CompiledKeys=k": "",
+	} {
+		if got, ok := ldflagsVersion(in); got != want || ok != (want != "") {
+			t.Errorf("ldflagsVersion(%q) = %q, %v", in, got, ok)
+		}
+	}
+}
+
+func TestSignRefusesABuildMadeAsAnotherVersion(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("builds a program")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "p")
+	os.Mkdir(src, 0o755)
+	os.WriteFile(filepath.Join(src, "go.mod"), []byte("module p\n\ngo 1.26\n"), 0o644)
+	os.WriteFile(filepath.Join(src, "main.go"), []byte("package main\n\nvar version = \"dev\"\n\nfunc main() { println(version) }\n"), 0o644)
+	bin := filepath.Join(dir, "built")
+	build := exec.Command("go", "build", "-ldflags", "-X main.version=3.0.0", "-o", bin, ".")
+	build.Dir = src
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Skipf("cannot build here: %v\n%s", err, out)
+	}
+	keyFile := filepath.Join(dir, "k")
+	runCmd("release", "keygen", "--out", keyFile)
+	sign := func(v string) int {
+		c, _, _ := runCmd("release", "sign", "--key", keyFile, "--version", v, "--platform", "linux-amd64", "--url", "https://x.example/a", "--file", bin)
+		return c
+	}
+	if sign("3.0.1") == 0 {
+		t.Error("signed a 3.0.0 build as 3.0.1")
+	}
+	if sign("3.0.0") != 0 {
+		t.Error("refused a build signed as its own version")
 	}
 }

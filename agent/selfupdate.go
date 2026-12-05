@@ -56,10 +56,13 @@ func (a *Agent) selfUpdate(ctx context.Context) {
 	}
 }
 
-// confirmNew confirms the running build once the config has been fetched from the server and the app is on
-// screen, both within healthWindow of the start; past that the build has failed.
+// confirmNew confirms the running build once a config fetch has worked in this run (a 304 counts) and the app
+// is on screen. A build that is only offline is not failing: it stays pending and keeps running until the
+// network returns. It has failed only when, past healthWindow, the server has answered a heartbeat and the
+// browser still is not up; the launcher then counts the start.
 func (a *Agent) confirmNew(ctx context.Context, now time.Time) {
-	if a.fetchedOK && a.alive(ctx) {
+	alive := a.alive(ctx)
+	if a.fetchedOK && alive {
 		if err := a.o.Updater.ConfirmHealthy(); err != nil {
 			a.log.Warn("could not record that the new version works", "error", err)
 			return // tried again next time round; the launcher counts starts meanwhile
@@ -68,8 +71,8 @@ func (a *Agent) confirmNew(ctx context.Context, now time.Time) {
 		a.log.Info("the new version works", "version", Version)
 		return
 	}
-	if !now.Before(a.started.Add(healthWindow)) {
-		a.log.Error("the new version did not fetch its config and show the app in time", "version", Version)
+	if !alive && a.beats > 0 && !now.Before(a.started.Add(healthWindow)) {
+		a.log.Error("the new version could not bring the app up", "version", Version)
 		a.fatal = ErrUnhealthy
 	}
 }
@@ -100,7 +103,11 @@ func (a *Agent) nextUpdateWake(now time.Time) time.Time {
 		return time.Time{}
 	}
 	if !a.confirmed && a.o.Updater.Pending() {
-		t, end := now.Add(healthPoll), a.started.Add(healthWindow)
+		end := a.started.Add(healthWindow)
+		if !now.Before(end) {
+			return time.Time{} // heartbeats wake the loop from here on
+		}
+		t := now.Add(healthPoll)
 		if end.Before(t) {
 			t = end
 		}

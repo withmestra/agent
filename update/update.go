@@ -13,14 +13,18 @@ package update
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"withmestra.com/agent/internal/diskfree"
 	"withmestra.com/agent/internal/fetch"
 	"withmestra.com/agent/protocol"
 	"withmestra.com/agent/update/layout"
@@ -55,6 +59,9 @@ type Options struct {
 	Version string
 	// Root is the install root (see package layout).
 	Root string
+	// FreeBytes reports the free space under a directory. Default: the real file system. A download is not
+	// started when the build will not fit.
+	FreeBytes func(dir string) (int64, error)
 	// Hook is a test seam called after each file operation (see layout.Layout.Hook).
 	Hook func(step string) error
 }
@@ -203,7 +210,13 @@ func (u *Updater) worthInstalling(rel protocol.Release) (bool, error) {
 
 func (u *Updater) install(ctx context.Context, rel protocol.Release) error {
 	v := rel.Version
+	if u.l.Complete(v) && !u.sameAsRelease(v, rel) {
+		os.RemoveAll(u.l.VersionDir(v)) // not what the release describes: fetch it again
+	}
 	if !u.l.Complete(v) {
+		if err := u.roomFor(rel.Size); err != nil {
+			return err
+		}
 		u.set("downloading", v)
 		stage := u.l.Stage(v)
 		dst := filepath.Join(stage, layout.BinaryName)
@@ -214,7 +227,8 @@ func (u *Updater) install(ctx context.Context, rel protocol.Release) error {
 		}
 		if size != rel.Size || !strings.EqualFold(sum, rel.SHA256) {
 			os.RemoveAll(stage)
-			return fmt.Errorf("update: %s is %d bytes, the release says %d", v, size, rel.Size)
+			return fmt.Errorf("update: the download of %s is %d bytes with sha256 %s; the release says %d bytes and %s",
+				v, size, sum, rel.Size, rel.SHA256)
 		}
 		u.set("installing", v)
 		if err := u.l.Commit(v); err != nil {
@@ -231,6 +245,30 @@ func (u *Updater) install(ctx context.Context, rel protocol.Release) error {
 	}
 	if err := u.l.Flip(v); err != nil {
 		return fmt.Errorf("update: switch to %s: %w", v, err)
+	}
+	return nil
+}
+
+// sameAsRelease reports whether the installed version v is the file the release describes.
+func (u *Updater) sameAsRelease(v string, rel protocol.Release) bool {
+	f, err := os.Open(u.l.Binary(v))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	return err == nil && n == rel.Size && hex.EncodeToString(h.Sum(nil)) == strings.ToLower(rel.SHA256)
+}
+
+// roomFor refuses a download that cannot fit. A free-space reading that fails does not stop the update.
+func (u *Updater) roomFor(size int64) error {
+	free := u.o.FreeBytes
+	if free == nil {
+		free = diskfree.Avail
+	}
+	if n, err := free(u.o.Root); err == nil && n < size {
+		return fmt.Errorf("update: %d bytes free under %s, the new version needs %d", n, u.o.Root, size)
 	}
 	return nil
 }
