@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package fetch downloads a file so that a dropped connection costs only the
+// missing bytes: the body is written to "<dst>.part", an interrupted download
+// is continued from there with a Range request, and the file only appears at
+// its final name once it is complete and (when a hash is given) verified.
+package fetch
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+// PartSuffix is appended to the destination name while a download is unfinished.
+const PartSuffix = ".part"
+
+// ToFile downloads url to dst. See Download for the details.
+func ToFile(ctx context.Context, client *http.Client, url, dst, wantSHA256 string, maxSize int64) error {
+	_, _, err := Download(ctx, client, url, dst, wantSHA256, maxSize)
+	return err
+}
+
+// Download fetches url into dst and returns the SHA-256 (lowercase hex) and size of what it stored.
+//
+// Bytes already in dst+".part" are kept and requested again with a Range
+// header; a server that ignores Range simply restarts the file. A download
+// that is cut short keeps its partial file and returns an error, so the next
+// call resumes. A body longer than maxSize (when maxSize > 0), or one whose
+// hash differs from wantSHA256 (when not empty), is deleted and refused.
+// dst is only created, by rename, from a complete verified file.
+func Download(ctx context.Context, client *http.Client, url, dst, wantSHA256 string, maxSize int64) (string, int64, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	part := dst + PartSuffix
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return "", 0, fmt.Errorf("fetch: %w", err)
+	}
+	// A second attempt without Range covers a stale or mismatched partial file.
+	for attempt := 0; attempt < 2; attempt++ {
+		retry, err := fetchOnce(ctx, client, url, part, maxSize)
+		if retry {
+			continue
+		}
+		if err != nil {
+			return "", 0, err
+		}
+		break
+	}
+	sum, size, err := hashFile(part)
+	if err != nil {
+		return "", 0, fmt.Errorf("fetch: %w", err)
+	}
+	if maxSize > 0 && size > maxSize {
+		os.Remove(part)
+		return "", 0, fmt.Errorf("fetch: %s is larger than the %d byte limit", url, maxSize)
+	}
+	if wantSHA256 != "" && sum != strings.ToLower(wantSHA256) {
+		os.Remove(part)
+		return "", 0, fmt.Errorf("fetch: %s has sha256 %s, want %s", url, sum, wantSHA256)
+	}
+	if err := os.Rename(part, dst); err != nil {
+		return "", 0, fmt.Errorf("fetch: %w", err)
+	}
+	if err := syncDir(filepath.Dir(dst)); err != nil {
+		return "", 0, fmt.Errorf("fetch: %w", err)
+	}
+	return sum, size, nil
+}
+
+// fetchOnce makes one request and appends the body to part. retry is true when
+// the partial file was thrown away and a fresh request should be made.
+func fetchOnce(ctx context.Context, client *http.Client, url, part string, maxSize int64) (retry bool, err error) {
+	var have int64
+	if st, err := os.Stat(part); err == nil {
+		have = st.Size()
+		if maxSize > 0 && have > maxSize {
+			os.Remove(part)
+			have = 0
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false, fmt.Errorf("fetch: %w", err)
+	}
+	if have > 0 {
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(have, 10)+"-")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("fetch: %w", err)
+	}
+	defer resp.Body.Close()
+
+	flags := os.O_WRONLY | os.O_CREATE | os.O_APPEND
+	switch resp.StatusCode {
+	case http.StatusOK:
+		have = 0
+		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	case http.StatusPartialContent:
+		if start, ok := rangeStart(resp.Header.Get("Content-Range")); !ok || start != have {
+			os.Remove(part)
+			return true, nil
+		}
+	case http.StatusRequestedRangeNotSatisfiable:
+		if have == 0 {
+			return false, fmt.Errorf("fetch: %s: %s", url, resp.Status)
+		}
+		// The partial file may already be the whole file, or be stale;
+		// start over rather than guess.
+		os.Remove(part)
+		return true, nil
+	default:
+		return false, fmt.Errorf("fetch: %s: %s", url, resp.Status)
+	}
+	if maxSize > 0 && resp.ContentLength >= 0 && have+resp.ContentLength > maxSize {
+		os.Remove(part)
+		return false, fmt.Errorf("fetch: %s is larger than the %d byte limit", url, maxSize)
+	}
+	f, err := os.OpenFile(part, flags, 0o600)
+	if err != nil {
+		return false, fmt.Errorf("fetch: %w", err)
+	}
+	var body io.Reader = resp.Body
+	if maxSize > 0 {
+		body = io.LimitReader(resp.Body, maxSize-have+1)
+	}
+	n, copyErr := io.Copy(f, body)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if maxSize > 0 && have+n > maxSize {
+		os.Remove(part)
+		return false, fmt.Errorf("fetch: %s is larger than the %d byte limit", url, maxSize)
+	}
+	// Bytes received before an error stay in the partial file for the next try.
+	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
+		return false, fmt.Errorf("fetch: %s: %w", url, err)
+	}
+	return false, nil
+}
+
+// rangeStart reads N from a "bytes N-M/T" Content-Range value.
+func rangeStart(v string) (int64, bool) {
+	rest, ok := strings.CutPrefix(v, "bytes ")
+	if !ok {
+		return 0, false
+	}
+	first, _, ok := strings.Cut(rest, "-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(first, 10, 64)
+	return n, err == nil && n >= 0
+}
+
+func hashFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
