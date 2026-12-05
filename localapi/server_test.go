@@ -671,6 +671,9 @@ func TestPanel(t *testing.T) {
 	wantError(t, e.do(t, "GET", "/api/v1/panel", nil), 504, "device_error")
 	e.panel.err = errors.New("serial gone")
 	wantError(t, e.do(t, "GET", "/api/v1/panel", nil), 500, "device_error")
+	e.panel.err = fmt.Errorf("wrapped: %w", ErrNoPanel)
+	wantError(t, e.do(t, "GET", "/api/v1/panel", nil), 409, "no_panel")
+	wantError(t, e.do(t, "POST", "/api/v1/panel", jsonBody(`{"command":"powerOn"}`)), 409, "no_panel")
 }
 
 func TestNoPanelIs409(t *testing.T) {

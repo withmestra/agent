@@ -125,7 +125,7 @@ func (s Settings) Heartbeat() int {
 
 // PanelSettings says how to reach the display panel, in the terms of the Mestra Panels module. Exactly one of
 // ProfileID (a built-in profile) or Profile (a profile document, inline) is set. Port is the serial port
-// name: "COM3" on Windows; on Linux and macOS /dev/tty* (such as "/dev/ttyUSB0") or /dev/serial/by-id/*. Host is a private "ip:port".
+// name: "COM3" on Windows; on Linux and macOS /dev/ttyS*, /dev/ttyUSB*, /dev/ttyACM*, /dev/ttyAMA* (such as "/dev/ttyUSB0") or /dev/serial/by-id/*. Host is a private "ip:port".
 // ExtraPorts approves LAN control ports beyond the documented panel ones.
 type PanelSettings struct {
 	ProfileID  string          `json:"profile_id,omitempty"`
@@ -226,7 +226,7 @@ var (
 	sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	hhmmPattern   = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
 	zonePattern   = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$`)
-	serialPath    = regexp.MustCompile(`^/dev/(tty[A-Za-z0-9._-]{1,60}|serial/by-id/[A-Za-z0-9._:+-]{1,128})$`)
+	serialPath    = regexp.MustCompile(`^/dev/(tty(S|USB|ACM|AMA)[0-9]{1,3}|serial/by-id/[A-Za-z0-9._:+-]{1,128})$`)
 	comPattern    = regexp.MustCompile(`^COM([1-9][0-9]{0,2})$`)
 	weekdays      = []string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
 )
@@ -384,7 +384,7 @@ func (p PanelSettings) Validate() error {
 			return fmt.Errorf("host: not allowed on a serial transport")
 		}
 		if !validSerialPort(p.Port) {
-			return fmt.Errorf("port: %q is not COM1..COM256, /dev/tty* or /dev/serial/by-id/*", p.Port)
+			return fmt.Errorf("port: %q is not COM1..COM256, /dev/ttyS|USB|ACM|AMA<n> or /dev/serial/by-id/*", p.Port)
 		}
 		if !containsInt(prof.Transport.Serial.Bauds, p.Baud) {
 			return fmt.Errorf("baud: %d is not one of the profile's speeds", p.Baud)
@@ -417,7 +417,11 @@ func validSerialPort(s string) bool {
 		fmt.Sscanf(m[1], "%d", &n)
 		return n >= 1 && n <= 256
 	}
-	return serialPath.MatchString(s) && !strings.Contains(s, "..")
+	if !serialPath.MatchString(s) {
+		return false
+	}
+	// A by-id name made only of dots is the directory itself or its parent.
+	return strings.Trim(s[strings.LastIndex(s, "/")+1:], ".") != ""
 }
 
 func containsInt(list []int, n int) bool {

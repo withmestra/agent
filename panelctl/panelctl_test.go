@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"withmestra.com/agent/localapi"
 	"withmestra.com/agent/protocol"
 	"withmestra.com/panels"
 	"withmestra.com/panels/fakepanel"
@@ -312,5 +313,12 @@ func TestSerialDevicePathOpensByPath(t *testing.T) {
 	// unsupported or as a bad config.
 	if _, err := c.Status(context.Background()); !errors.Is(err, panels.ErrPortFailed) {
 		t.Fatalf("Status = %v, want ErrPortFailed", err)
+	}
+}
+
+func TestNoPanelErrorIsLocalapis(t *testing.T) {
+	t.Parallel()
+	if !errors.Is(ErrNoPanel, localapi.ErrNoPanel) {
+		t.Fatal("panelctl.ErrNoPanel is not localapi.ErrNoPanel")
 	}
 }

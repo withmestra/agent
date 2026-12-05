@@ -107,10 +107,10 @@ func TestPanelSettingsSerialAndInline(t *testing.T) {
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("serial: %v", err)
 	}
-	for name, port := range map[string]string{"com": "COM3", "empty": "", "traversal": "/dev/../etc/x", "outside dev": "/tmp/x", "tty by id": "/dev/serial/by-id/usb-FTDI_1-if00-port0", "disk": "/dev/sda", "null": "/dev/null", "mem": "/dev/mem", "bare tty": "/dev/tty", "com0": "COM0", "com257": "COM257", "com leading zero": "COM03"} {
+	for name, port := range map[string]string{"com": "COM3", "empty": "", "traversal": "/dev/../etc/x", "outside dev": "/tmp/x", "tty by id": "/dev/serial/by-id/usb-FTDI_1-if00-port0", "disk": "/dev/sda", "null": "/dev/null", "mem": "/dev/mem", "bare tty": "/dev/tty", "console": "/dev/tty1", "ttyS dotdot": "/dev/ttyS0/../x", "by-id dots": "/dev/serial/by-id/..", "by-id dot": "/dev/serial/by-id/.", "ttyS": "/dev/ttyS0", "ttyACM": "/dev/ttyACM1", "ttyAMA": "/dev/ttyAMA0", "ttyUSB none": "/dev/ttyUSB", "com0": "COM0", "com257": "COM257", "com leading zero": "COM03"} {
 		p := ok
 		p.Port = port
-		if err := p.Validate(); (err == nil) != (name == "com" || name == "tty by id") {
+		if err := p.Validate(); (err == nil) != (name == "com" || name == "tty by id" || strings.HasPrefix(name, "ttyS") && name != "ttyS dotdot" || name == "ttyACM" || name == "ttyAMA") {
 			t.Errorf("port %s (%q): %v", name, port, err)
 		}
 	}

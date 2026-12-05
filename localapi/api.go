@@ -63,9 +63,15 @@ func unavailable(w http.ResponseWriter, what string) {
 	writeError(w, http.StatusServiceUnavailable, "unavailable", what+" is not available on this agent")
 }
 
+// ErrNoPanel is what a PanelControl returns when no display panel is configured (the panel can change while the
+// agent runs, so the control exists even then). The API answers it as 409 no_panel.
+var ErrNoPanel = errors.New("no display panel is configured")
+
 // deviceError maps an error from the device or the panel to a status and code.
 func deviceError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrNoPanel):
+		writeError(w, http.StatusConflict, "no_panel", "no display panel is configured on this device")
 	case errors.Is(err, device.ErrUnsupported), errors.Is(err, panels.ErrUnsupported):
 		writeError(w, http.StatusNotImplemented, "unsupported", "this device cannot do that")
 	case errors.Is(err, panels.ErrTimeout):

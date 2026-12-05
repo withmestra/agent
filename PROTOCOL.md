@@ -226,7 +226,7 @@ against the signed config, and refuses it if either differs. Switching the app i
 | `profile_id` | the id of a built-in panel profile |
 | `profile` | or an inline panel profile (the JSON document the Panels module parses, at most 32 KiB, which is that module's `MaxProfileBytes`); exactly one of `profile_id` and `profile` |
 | `transport` | `serial` or `lan`; the profile must support it |
-| `port` | serial only: the serial port name: `COM1` to `COM256` on Windows; on Linux and macOS a device path under `/dev/tty*` (such as `/dev/ttyUSB0`) or `/dev/serial/by-id/*`. No other `/dev` path is accepted |
+| `port` | serial only: the serial port name: `COM1` to `COM256` on Windows; on Linux and macOS a serial device path: `/dev/ttyS<n>`, `/dev/ttyUSB<n>`, `/dev/ttyACM<n>`, `/dev/ttyAMA<n>` (`n` is 1 to 3 digits) or `/dev/serial/by-id/<name>` (the name is not made only of dots). No other `/dev` path is accepted (not `/dev/tty1`, `/dev/tty`, or anything with `..`) |
 | `baud` | serial only: one of the profile's speeds |
 | `host` | lan only: a literal private IP address and the profile's control port in canonical form, `192.168.1.20:4352`; no names, loopback or link-local addresses |
 | `set_id` | the panel's set id, within the profile's range |

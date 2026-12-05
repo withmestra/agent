@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 
+	"withmestra.com/agent/localapi"
 	"withmestra.com/agent/protocol"
 	"withmestra.com/panels"
 	"withmestra.com/panels/profile"
@@ -28,7 +29,7 @@ import (
 
 var (
 	// ErrNoPanel means no panel is configured.
-	ErrNoPanel = errors.New("panelctl: no display panel is configured")
+	ErrNoPanel = localapi.ErrNoPanel
 	// ErrBadValue means a command's value is missing or not one the command takes.
 	ErrBadValue = errors.New("panelctl: bad value for the command")
 )
