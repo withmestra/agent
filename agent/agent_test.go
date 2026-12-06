@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1181,10 +1182,14 @@ func TestLogRotatesAndKeepsTwoFiles(t *testing.T) {
 	var total int64
 	for _, e := range es {
 		names = append(names, e.Name())
-		st, _ := e.Info()
-		total += st.Size()
-		if st.Size() > 1000 {
-			t.Errorf("%s is %d bytes, over the limit", e.Name(), st.Size())
+		// Read the file itself: on Windows a directory entry's size lags behind a file that is still open.
+		b, err := os.ReadFile(filepath.Join(d.Path(LogDir), e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += int64(len(b))
+		if len(b) > 1000 {
+			t.Errorf("%s is %d bytes, over the limit", e.Name(), len(b))
 		}
 	}
 	if len(names) != 2 || names[0] != LogFile || names[1] != LogFile+".1" {
@@ -1206,7 +1211,7 @@ func TestLogRotatesAndKeepsTwoFiles(t *testing.T) {
 		t.Fatalf("short tail = %q", short)
 	}
 	// The log lives under the state directory with owner-only permissions.
-	if st, err := os.Stat(filepath.Join(d.Path(LogDir), LogFile)); err != nil || st.Mode().Perm() != 0o600 {
+	if st, err := os.Stat(filepath.Join(d.Path(LogDir), LogFile)); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) { // Windows has no unix modes
 		t.Fatalf("log file: %v %v", st, err)
 	}
 }

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build !windows
+
+// Self-update installs into the Linux layout (update/layout) and ships only in the Linux agent (README, Platforms).
+
 package update
 
 import (

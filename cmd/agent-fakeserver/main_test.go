@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -19,7 +20,7 @@ func TestKeysAreCreatedOnceWithOwnerOnlyMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0o600 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) { // Windows has no unix modes
 		t.Fatalf("stat %v mode %v", err, info.Mode())
 	}
 	k2, err := loadOrCreateKeys(path)
@@ -64,7 +65,7 @@ func TestAllRotatedKeysAreSaved(t *testing.T) {
 	if err != nil || len(got) != 2 || !got[0].Equal(set[0]) || !got[1].Equal(set[1]) {
 		t.Fatalf("reloaded %d keys, err %v", len(got), err)
 	}
-	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
+	if info, _ := os.Stat(path); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 { // Windows has no unix modes
 		t.Fatalf("mode %v", info.Mode())
 	}
 }

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build !windows
+
+// The launcher starts the current version through its symlink and exec; it ships only for Linux (README,
+// Platforms).
+
 package main
 
 import (

@@ -109,7 +109,7 @@ func TestSetupReplacesTheFileAndReportsAFailingCommand(t *testing.T) {
 	if !strings.Contains(errb.String(), "systemctl restart mestra-agent.service") {
 		t.Fatalf("stderr %q does not name the failing command", errb.String())
 	}
-	if st, _ := os.Stat(env); st.Mode().Perm() != 0o600 {
+	if st, _ := os.Stat(env); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 { // Windows has no unix modes
 		t.Fatalf("env file mode = %v", st.Mode().Perm())
 	}
 }

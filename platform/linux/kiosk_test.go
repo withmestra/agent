@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build !windows
+
+// The Linux kiosk: systemd units, Chromium policy files and unix file modes. It runs only on Linux (README,
+// Platforms); macOS still runs these tests.
+
 package linux
 
 import (

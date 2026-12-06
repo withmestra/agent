@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//go:build !windows
+
+// The install layout is Linux only (README, Platforms): a symlinked current version, executable bits and
+// directory flushes, which Windows does not have. Only the Linux agent and launcher use it.
+
 package layout
 
 import (
