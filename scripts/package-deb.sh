@@ -37,7 +37,9 @@ export VERSION=$version ARCH=$arch BIN_DIR
 if [ -n "${NFPM:-}" ]; then
   $NFPM package --config packaging/linux/nfpm.yaml --packager deb --target "$out/mestra-agent_${version}_${arch}.deb"
 else
-  go run github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION package \
+  # nfpm's module needs a newer Go than this one; let go run fetch it even where GOTOOLCHAIN=local is set (as
+  # actions/setup-go does).
+  GOTOOLCHAIN=auto go run github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION package \
     --config packaging/linux/nfpm.yaml --packager deb --target "$out/mestra-agent_${version}_${arch}.deb"
 fi
 echo "package-deb: $out/mestra-agent_${version}_${arch}.deb"
