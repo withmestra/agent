@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -427,11 +429,32 @@ func TestInstallRefusesNonBundleApp(t *testing.T) {
 	}
 }
 
+// readSignal is a response body that closes written when it is asked for more after handing out some bytes:
+// the reader (fetch's copy loop) has then written those bytes to its file.
+type readSignal struct {
+	io.ReadCloser
+	n       int
+	written func()
+}
+
+func (r *readSignal) Read(p []byte) (int, error) {
+	if r.n > 0 {
+		r.written()
+	}
+	n, err := r.ReadCloser.Read(p)
+	r.n += n
+	return n, err
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestCurrentAndMarkGoodDoNotWaitForADownload(t *testing.T) {
 	t.Parallel()
 	oldZ := goodZip(t, "old")
 	newZ := makeZip(t, entry{name: "index.html", body: strings.Repeat("n", 20000)})
-	started, release := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/old" {
 			http.ServeContent(w, r, "b.zip", time.Time{}, bytes.NewReader(oldZ))
@@ -441,12 +464,38 @@ func TestCurrentAndMarkGoodDoNotWaitForADownload(t *testing.T) {
 		w.WriteHeader(200)
 		w.Write(newZ[:len(newZ)/2])
 		w.(http.Flusher).Flush()
-		close(started)
-		<-release // the body stays open until the test lets it finish
+		select { // the body stays open until the test lets it finish
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 		w.Write(newZ[len(newZ)/2:])
 	}))
-	defer srv.Close()
-	s, _ := newStore(t, srv)
+	t.Cleanup(srv.Close)
+	// Registered after srv.Close, so it runs first: a failing check cannot leave the handler holding Close up.
+	finish := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(finish)
+
+	// The download counts as stuck once the agent has written the first half to its partial file and waits for
+	// the rest. The server flushing that half is not enough: the agent may not have read it, or even created
+	// the file, yet.
+	written := make(chan struct{})
+	base := srv.Client().Transport
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err == nil && r.URL.Path == "/new" {
+			resp.Body = &readSignal{ReadCloser: resp.Body, written: sync.OnceFunc(func() { close(written) })}
+		}
+		return resp, err
+	})}
+	d, err := state.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewStore(d, client)
+	if err != nil {
+		t.Fatal(err)
+	}
 	oldApp := appFor(srv.URL+"/old", oldZ, "1")
 	oldDir, err := s.Install(t.Context(), oldApp)
 	if err != nil {
@@ -455,7 +504,11 @@ func TestCurrentAndMarkGoodDoNotWaitForADownload(t *testing.T) {
 	newApp := appFor(srv.URL+"/new", newZ, "2")
 	done := make(chan error, 1)
 	go func() { _, err := s.Install(t.Context(), newApp); done <- err }()
-	<-started
+	select {
+	case <-written:
+	case err := <-done:
+		t.Fatalf("install ended before the download stalled: %v", err)
+	}
 
 	// Everything the local server and the agent call must answer while the download is stuck.
 	if dir, v := s.Current(); dir != oldDir || v != "1" {
@@ -465,10 +518,10 @@ func TestCurrentAndMarkGoodDoNotWaitForADownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The unfinished download must survive that MarkGood's pruning.
-	if _, err := os.Stat(filepath.Join(s.root, newApp.SHA256+".zip.part")); err != nil {
-		t.Fatalf("in-flight download pruned: %v", err)
+	if st, err := os.Stat(filepath.Join(s.root, newApp.SHA256+".zip.part")); err != nil || st.Size() == 0 {
+		t.Fatalf("in-flight download pruned: %v %v", st, err)
 	}
-	close(release)
+	finish()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
