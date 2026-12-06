@@ -15,7 +15,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -132,11 +134,11 @@ func Download(ctx context.Context, client *http.Client, url, dst, wantSHA256 str
 	}
 	if maxSize > 0 && size > maxSize {
 		discard(part)
-		return "", 0, fmt.Errorf("fetch: %s is larger than the %d byte limit", url, maxSize)
+		return "", 0, fmt.Errorf("fetch: %s is larger than the %d byte limit", redactURL(url), maxSize)
 	}
 	if wantSHA256 != "" && sum != strings.ToLower(wantSHA256) {
 		discard(part)
-		return "", 0, fmt.Errorf("fetch: %s has sha256 %s, want %s", url, sum, wantSHA256)
+		return "", 0, fmt.Errorf("fetch: %s has sha256 %s, want %s", redactURL(url), sum, wantSHA256)
 	}
 	if err := os.Rename(part, dst); err != nil {
 		return "", 0, fmt.Errorf("fetch: %w", err)
@@ -171,7 +173,7 @@ func fetchOnce(ctx context.Context, client *http.Client, url, dst string, hashKn
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return false, fmt.Errorf("fetch: %w", err)
+		return false, fmt.Errorf("fetch: %w", scrubErr(err, url))
 	}
 	if have > 0 {
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(have, 10)+"-")
@@ -181,7 +183,7 @@ func fetchOnce(ctx context.Context, client *http.Client, url, dst string, hashKn
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("fetch: %w", err)
+		return false, fmt.Errorf("fetch: %w", scrubErr(err, url))
 	}
 	defer resp.Body.Close()
 
@@ -207,18 +209,18 @@ func fetchOnce(ctx context.Context, client *http.Client, url, dst string, hashKn
 		}
 	case http.StatusRequestedRangeNotSatisfiable:
 		if have == 0 {
-			return false, fmt.Errorf("fetch: %s: %s", url, resp.Status)
+			return false, fmt.Errorf("fetch: %s: %s", redactURL(url), resp.Status)
 		}
 		// The partial file may already be the whole file, or be stale;
 		// start over rather than guess.
 		discard(part)
 		return true, nil
 	default:
-		return false, fmt.Errorf("fetch: %s: %s", url, resp.Status)
+		return false, fmt.Errorf("fetch: %s: %s", redactURL(url), resp.Status)
 	}
 	if maxSize > 0 && resp.ContentLength >= 0 && have+resp.ContentLength > maxSize {
 		discard(part)
-		return false, fmt.Errorf("fetch: %s is larger than the %d byte limit", url, maxSize)
+		return false, fmt.Errorf("fetch: %s is larger than the %d byte limit", redactURL(url), maxSize)
 	}
 	f, err := os.OpenFile(part, flags, 0o600)
 	if err != nil {
@@ -240,11 +242,11 @@ func fetchOnce(ctx context.Context, client *http.Client, url, dst string, hashKn
 	closeErr := f.Close()
 	if maxSize > 0 && have+n > maxSize {
 		discard(part)
-		return false, fmt.Errorf("fetch: %s is larger than the %d byte limit", url, maxSize)
+		return false, fmt.Errorf("fetch: %s is larger than the %d byte limit", redactURL(url), maxSize)
 	}
 	// Bytes received before an error stay in the partial file for the next try.
 	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
-		return false, fmt.Errorf("fetch: %s: %w", url, err)
+		return false, fmt.Errorf("fetch: %s: %w", redactURL(url), scrubErr(err, url))
 	}
 	return false, nil
 }
@@ -287,4 +289,43 @@ func syncDir(dir string) error {
 	}
 	defer f.Close()
 	return f.Sync()
+}
+
+// redactURL reduces a URL to scheme and host, plus the extension of the last
+// path element. Bundle URLs carry a download credential in the path or query,
+// so nothing else may reach an error string, which ends up in the status.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "<url>"
+	}
+	return u.Scheme + "://" + u.Host + "/\u2026" + path.Ext(u.Path)
+}
+
+type scrubbedError struct {
+	msg string
+	err error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.err }
+
+// scrubErr returns err with every URL it names, and each *url.Error's URL,
+// redacted in its text. The original error stays reachable through Unwrap.
+func scrubErr(err error, urls ...string) error {
+	if err == nil {
+		return nil
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if ue, ok := e.(*url.Error); ok {
+			urls = append(urls, ue.URL)
+		}
+	}
+	msg := err.Error()
+	for _, u := range urls {
+		if u != "" {
+			msg = strings.ReplaceAll(msg, u, redactURL(u))
+		}
+	}
+	return &scrubbedError{msg: msg, err: err}
 }
