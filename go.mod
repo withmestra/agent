@@ -3,7 +3,7 @@ module withmestra.com/agent
 go 1.26.0
 
 require (
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	withmestra.com/panels v0.1.1
 )
 
